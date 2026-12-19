@@ -9,7 +9,8 @@ import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.os.Build
 import com.smartplay.pronext.data.CarStateRepository
-import com.smartplay.pronext.data.VehicleAlertItem
+import com.smartplay.pronext.data.TelemetryJsonParser
+import com.smartplay.pronext.data.WireLogStore
 import com.smartplay.pronext.protocol.JsonRpcEngine
 import com.smartplay.pronext.protocol.OspDeframer
 import com.smartplay.pronext.protocol.WireLogEntry
@@ -26,16 +27,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.io.IOException
 import java.util.UUID
@@ -66,12 +59,13 @@ class SmartPlayManager(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deframer = OspDeframer()
+    private val wireLogStore = WireLogStore(context)
     private val txChannel = Channel<ByteArray>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus())
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
 
-    private val _wireLogs = MutableStateFlow<List<WireLogEntry>>(emptyList())
+    private val _wireLogs = MutableStateFlow<List<WireLogEntry>>(wireLogStore.loadRecent(400))
     val wireLogs: StateFlow<List<WireLogEntry>> = _wireLogs.asStateFlow()
 
     val rpc = JsonRpcEngine { frame ->
@@ -86,6 +80,7 @@ class SmartPlayManager(
     private var sessionJob: Job? = null
     private var serverSocket: BluetoothServerSocket? = null
     private var activeSocket: BluetoothSocket? = null
+    private var lastPostBootSyncAtMs: Long = 0L
 
     init {
         scope.launch {
@@ -95,10 +90,16 @@ class SmartPlayManager(
         }
         scope.launch {
             rpc.logs.collect { entry ->
+                wireLogStore.append(entry)
                 val current = _wireLogs.value
-                _wireLogs.value = (listOf(entry) + current).take(120)
+                _wireLogs.value = (listOf(entry) + current).take(400)
             }
         }
+    }
+
+    fun clearWireLogs() {
+        wireLogStore.clear()
+        _wireLogs.value = emptyList()
     }
 
     @SuppressLint("MissingPermission")
@@ -231,19 +232,39 @@ class SmartPlayManager(
         // Blocking RX reader loop (runs until HU disconnects)
         val buffer = ByteArray(8192)
         val input = socket.inputStream
+        var rxTotalBytes = 0L
+        var rxTotalFrames = 0L
         try {
             while (currentSession.isActive) {
                 val n = input.read(buffer)
                 if (n < 0) break
                 if (n > 0) {
+                    val isFirstChunk = rxTotalBytes == 0L
+                    rxTotalBytes += n
                     val frames = deframer.feed(buffer, n)
+                    if (isFirstChunk && frames.isEmpty()) {
+                        val previewHex = buffer.take(minOf(n, 48)).joinToString(" ") { b ->
+                            "%02X".format(b.toInt() and 0xFF)
+                        }
+                        rpc.emitSystemLog("RX raw chunk ($n B, buffering)", previewHex)
+                    }
                     for (frame in frames) {
-                        rpc.onIncomingJson(frame.json, frame.checksumValid)
+                        rxTotalFrames++
+                        if (!frame.checksumValid) {
+                            rpc.emitSystemLog(
+                                "RX checksum mismatch (${frame.rawPayloadSize} B)",
+                                frame.json.take(300)
+                            )
+                        }
+                        rpc.onIncomingJson(frame.json, frame.checksumValid, frame.rawPayloadSize)
                     }
                 }
             }
         } catch (e: IOException) {
-            rpc.emitSystemLog("RFCOMM disconnected", e.message ?: "Connection reset")
+            rpc.emitSystemLog(
+                "RFCOMM disconnected",
+                "${e.message ?: "Connection reset"} (rxBytes=$rxTotalBytes, rxFrames=$rxTotalFrames)"
+            )
         } finally {
             closeSession()
             repository.updateSnapshot { it.copy(deviceStatus = "Disconnected") }
@@ -282,37 +303,40 @@ class SmartPlayManager(
         _connectionStatus.value = _connectionStatus.value.copy(isSyncing = true)
         rpc.emitSystemLog("Syncing full car telemetry & state...")
         try {
+            // Fire queries without blocking 1.2s per call: Maruti HU replies via async *.on* notifications
             val queries = listOf(
+                "vehicleinfo.requestDeviceInfo",
                 "common.requestDeviceStatus",
+                "vehicleinfo.requestTPMSInformation",
+                "vehicleinfo.requestACPAGEInformation",
+                "vehicleinfo.requestAmbientLightInfo",
+                "vehicleinfo.requestWirelessChargingStatus",
+                "vehicleinfo.requestAlertList",
+                "vehicleinfo.requestDashboardList",
                 "common.requestVolume",
                 "common.requestMuteStatus",
-                "common.requestAudioSourceList",
                 "common.requestCurrentAudioSource",
+                "common.requestAudioSourceList",
                 "media.requestTrackInfo",
                 "media.requestPlaybackStatus",
                 "media.requestRepeatMode",
                 "media.requestShuffleMode",
                 "tuner.requestCurrentStationInfo",
                 "tuner.requestPresetList",
-                "vehicleinfo.requestTPMSInformation",
-                "vehicleinfo.requestACPAGEInformation",
-                "vehicleinfo.requestAmbientLightInfo",
-                "vehicleinfo.requestWirelessChargingStatus",
-                "vehicleinfo.requestAlertList",
+                "vehicleinfo.requestSpeedLimitAlertStatus",
+                "vehicleinfo.requestVehicleSettings",
+                "vehicleinfo.requestEnergyEfficiencyHistoryAvailability",
                 "audiosettings.requestAvailableEqualizerPresetList",
                 "audiosettings.requestCurrentEqualizerPreset",
                 "audiosettings.requestBass",
                 "audiosettings.requestMid",
-                "audiosettings.requestTreble"
+                "audiosettings.requestTreble",
+                "audiosettings.requestBalanceFader"
             )
             for (method in queries) {
                 if (_connectionStatus.value.state != ConnectionState.CONNECTED) break
-                val resp = rpc.request(method, timeoutMs = 1200L)
-                val resultObj = resp?.get("result") as? JsonObject
-                if (resultObj != null) {
-                    applyResultForMethod(method, resultObj)
-                }
-                delay(45)
+                rpc.notify(method, includeId = true)
+                delay(40)
             }
 
             if (repository.profile.value.autoStartTelemetryStream &&
@@ -330,13 +354,14 @@ class SmartPlayManager(
                     "media.startUpdatingPlaybackPosition"
                 )
                 for (streamMethod in streams) {
-                    rpc.notify(streamMethod)
-                    delay(35)
+                    if (_connectionStatus.value.state != ConnectionState.CONNECTED) break
+                    rpc.notify(streamMethod, includeId = true)
+                    delay(40)
                 }
             }
 
             repository.updateSnapshot { it.copy(lastSyncedAtMs = System.currentTimeMillis()) }
-            rpc.emitSystemLog("Car sync complete")
+            rpc.emitSystemLog("Car sync dispatched", "${queries.size} queries sent")
         } finally {
             _connectionStatus.value = _connectionStatus.value.copy(isSyncing = false)
         }
@@ -348,37 +373,45 @@ class SmartPlayManager(
             return
         }
         val profile = repository.profile.value
+        if (profile.viewOnlyMode) {
+            rpc.emitSystemLog("Push skipped", "View-Only Mode is enabled")
+            return
+        }
         rpc.emitSystemLog("Pushing saved profile to car...")
 
-        rpc.request(
-            "common.setVolume",
-            buildJsonObject { put("volume", profile.preferredVolume) },
-            timeoutMs = 1500L
-        )
-        delay(50)
-        rpc.request(
-            "common.changeAudioSource",
-            buildJsonObject { put("source", profile.preferredSource) },
-            timeoutMs = 1500L
-        )
-        delay(50)
-        rpc.request(
-            "vehicleinfo.changeAmbientLightStatus",
-            buildJsonObject { put("status", profile.preferredAmbientEnabled) },
-            timeoutMs = 1500L
-        )
-        delay(50)
-        rpc.request(
-            "vehicleinfo.changeAmbientLightBrightness",
-            buildJsonObject { put("step", profile.preferredAmbientBrightness) },
-            timeoutMs = 1500L
-        )
-        delay(50)
-        rpc.request(
-            "vehicleinfo.changeAmbientLightColor",
-            buildJsonObject { put("color", profile.preferredAmbientColor) },
-            timeoutMs = 1500L
-        )
+        if (profile.allowVolumeControl) {
+            rpc.notify(
+                "common.setVolume",
+                buildJsonObject { put("volume", profile.preferredVolume) },
+                includeId = true
+            )
+            delay(50)
+            rpc.notify(
+                "common.changeAudioSource",
+                buildJsonObject { put("source", profile.preferredSource) },
+                includeId = true
+            )
+            delay(50)
+        }
+        if (profile.allowAmbientControl) {
+            rpc.notify(
+                "vehicleinfo.changeAmbientLightStatus",
+                buildJsonObject { put("status", profile.preferredAmbientEnabled) },
+                includeId = true
+            )
+            delay(50)
+            rpc.notify(
+                "vehicleinfo.changeAmbientLightBrightness",
+                buildJsonObject { put("step", profile.preferredAmbientBrightness) },
+                includeId = true
+            )
+            delay(50)
+            rpc.notify(
+                "vehicleinfo.changeAmbientLightColor",
+                buildJsonObject { put("color", profile.preferredAmbientColor) },
+                includeId = true
+            )
+        }
         repository.markProfilePushed()
         rpc.emitSystemLog("Saved profile pushed to car")
     }
@@ -410,246 +443,62 @@ class SmartPlayManager(
             "vehicleinfo.requestAlertList" -> "vehicleinfo.onAlertList"
             "audiosettings.requestCurrentEqualizerPreset" -> "audiosettings.onEqualizerPreset"
             "audiosettings.requestAvailableEqualizerPresetList" -> "audiosettings.onAvailableEqualizerPresetList"
+            "audiosettings.requestBalanceFader" -> "audiosettings.onBalanceFader"
             else -> method
         }
         handleIncomingRpc(mapped, obj)
     }
 
     private fun handleIncomingRpc(method: String, p: JsonObject) {
+        if (method == "echo") {
+            scope.launch { rpc.notify("onEcho", p) }
+            return
+        }
+        if (method == "eap.connection") {
+            val state = p["eap"]?.toString().orEmpty().trim('"')
+            rpc.emitSystemLog("Head unit EAP state", state)
+            return
+        }
         val now = System.currentTimeMillis()
         repository.updateSnapshot { snap ->
-            when (method) {
-                "common.onVolume" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(
-                        volume = p.int("volume") ?: snap.audio.volume
-                    )
-                )
-                "common.onMuteStatus" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(
-                        muted = p.bool("status") ?: p.bool("mute") ?: snap.audio.muted
-                    )
-                )
-                "common.onCurrentAudioSource" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(
-                        currentSource = p.str("source") ?: snap.audio.currentSource
-                    )
-                )
-                "common.onAudioSourceList" -> {
-                    val list = p.strList("list").ifEmpty { snap.audio.availableSources }
-                    snap.copy(lastSyncedAtMs = now, audio = snap.audio.copy(availableSources = list))
-                }
-                "common.onDeviceStatus" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    deviceStatus = p.str("status") ?: "Ready"
-                )
-                "media.onTrackInfo" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    media = snap.media.copy(
-                        title = p.str("title") ?: p.str("track") ?: snap.media.title,
-                        artist = p.str("artist") ?: snap.media.artist,
-                        album = p.str("album") ?: snap.media.album,
-                        durationSec = p.int("duration") ?: snap.media.durationSec
-                    )
-                )
-                "media.onPlaybackPosition" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    media = snap.media.copy(
-                        positionSec = p.int("position") ?: snap.media.positionSec,
-                        durationSec = p.int("duration") ?: snap.media.durationSec
-                    )
-                )
-                "media.onPlay" -> snap.copy(lastSyncedAtMs = now, media = snap.media.copy(isPlaying = true))
-                "media.onPause" -> snap.copy(lastSyncedAtMs = now, media = snap.media.copy(isPlaying = false))
-                "media.onRepeatMode" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    media = snap.media.copy(repeatMode = p.str("mode") ?: snap.media.repeatMode)
-                )
-                "media.onShuffleMode" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    media = snap.media.copy(shuffleMode = p.str("mode") ?: snap.media.shuffleMode)
-                )
-                "tuner.onCurrentStationInfo" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    tuner = snap.tuner.copy(
-                        frequency = p.str("frequency") ?: snap.tuner.frequency,
-                        unit = p.str("unit") ?: snap.tuner.unit,
-                        stationText = p.str("text") ?: p.str("service") ?: snap.tuner.stationText
-                    )
-                )
-                "tuner.onPresetList" -> {
-                    val presets = (p["presets"] as? JsonArray)?.mapNotNull { el ->
-                        (el as? JsonObject)?.let { it.str("frequency") ?: it.str("preset") } ?: el.asText()
-                    } ?: snap.tuner.presets
-                    snap.copy(lastSyncedAtMs = now, tuner = snap.tuner.copy(presets = presets))
-                }
-                "tuner.onSelectedPreset" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    tuner = snap.tuner.copy(preset = p.int("preset") ?: snap.tuner.preset)
-                )
-                "vehicleinfo.onTPMSInformation" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        tpms = snap.telemetry.tpms.copy(
-                            unit = p.str("unit") ?: snap.telemetry.tpms.unit,
-                            carType = p.str("cartype") ?: snap.telemetry.tpms.carType,
-                            carColor = p.str("carcolor") ?: snap.telemetry.tpms.carColor,
-                            frontLeft = p.str("frontleftwheel") ?: snap.telemetry.tpms.frontLeft,
-                            frontRight = p.str("frontrightwheel") ?: snap.telemetry.tpms.frontRight,
-                            rearLeft = p.str("rearleftwheel") ?: snap.telemetry.tpms.rearLeft,
-                            rearRight = p.str("rearrightwheel") ?: snap.telemetry.tpms.rearRight
-                        )
-                    )
-                )
-                "vehicleinfo.onACPAGEInformation" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    climate = snap.climate.copy(
-                        acSwitch = p.bool("switchstatus") ?: p.bool("climateacstatus") ?: snap.climate.acSwitch,
-                        autoMode = p.bool("status") ?: snap.climate.autoMode,
-                        freshAir = p.bool("airintakestatus") ?: snap.climate.freshAir,
-                        temperature = p.str("temperature") ?: snap.climate.temperature,
-                        fanSpeed = p.int("fanvalue") ?: snap.climate.fanSpeed,
-                        climateControlMode = p.str("climatecontrolmode") ?: snap.climate.climateControlMode
-                    )
-                )
-                "vehicleinfo.onAmbientLightInfo" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    ambientLight = snap.ambientLight.copy(
-                        enabled = p.bool("status") ?: snap.ambientLight.enabled,
-                        colorAvailable = p.bool("coloravailable") ?: snap.ambientLight.colorAvailable,
-                        brightness = p.int("brightness") ?: snap.ambientLight.brightness,
-                        color = p.str("color") ?: snap.ambientLight.color
-                    )
-                )
-                "vehicleinfo.onDrivingRange" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        drivingRange = p.str("level") ?: p.str("value") ?: p.str("range") ?: snap.telemetry.drivingRange,
-                        drivingRangeUnit = p.str("unit") ?: snap.telemetry.drivingRangeUnit
-                    )
-                )
-                "vehicleinfo.onAverageEnergyEfficiency" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        avgEfficiency = p.str("level") ?: p.str("value") ?: snap.telemetry.avgEfficiency,
-                        efficiencyUnit = p.str("unit") ?: snap.telemetry.efficiencyUnit
-                    )
-                )
-                "vehicleinfo.onInstantaneousEnergyEfficiency" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        instantEfficiency = p.str("level") ?: p.str("value") ?: snap.telemetry.instantEfficiency
-                    )
-                )
-                "vehicleinfo.onEcoScore" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        ecoScore = p.str("level") ?: p.str("score") ?: snap.telemetry.ecoScore
-                    )
-                )
-                "vehicleinfo.onAverageSpeed" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        averageSpeed = p.str("level") ?: p.str("speed") ?: snap.telemetry.averageSpeed
-                    )
-                )
-                "vehicleinfo.onDrivingTime" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        drivingTime = p.str("level") ?: p.str("time") ?: snap.telemetry.drivingTime
-                    )
-                )
-                "vehicleinfo.onOneDrivingMileage" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        tripMileage = p.str("level") ?: p.str("mileage") ?: snap.telemetry.tripMileage
-                    )
-                )
-                "vehicleinfo.onWirelessChargingStatus", "vehicleinfo.onWirelessChargingInfo" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    telemetry = snap.telemetry.copy(
-                        wirelessChargingActive = p.bool("status") ?: snap.telemetry.wirelessChargingActive,
-                        wirelessChargingStatus = p.str("chargingstatus") ?: p.str("content") ?: snap.telemetry.wirelessChargingStatus
-                    )
-                )
-                "vehicleinfo.onAlertList" -> {
-                    val items = (p["list"] as? JsonArray)?.mapNotNull { el ->
-                        val o = el as? JsonObject ?: return@mapNotNull null
-                        VehicleAlertItem(
-                            type = o.str("type") ?: "Alert",
-                            active = o.bool("active") ?: true,
-                            detail = o.str("detail").orEmpty()
-                        )
-                    } ?: snap.alerts
-                    snap.copy(lastSyncedAtMs = now, alerts = items)
-                }
-                "vehicleinfo.onAlert" -> {
-                    val type = p.str("type") ?: "Alert"
-                    val active = p.bool("active") ?: true
-                    val detail = p.str("detail").orEmpty()
-                    val filtered = snap.alerts.filterNot { it.type == type }
-                    val updated = if (active) listOf(VehicleAlertItem(type, true, detail)) + filtered else filtered
-                    snap.copy(lastSyncedAtMs = now, alerts = updated)
-                }
-                "audiosettings.onEqualizerPreset" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(eqPreset = p.str("preset") ?: snap.audio.eqPreset)
-                )
-                "audiosettings.onAvailableEqualizerPresetList" -> {
-                    val presets = p.strList("list").ifEmpty { snap.audio.availableEqPresets }
-                    snap.copy(lastSyncedAtMs = now, audio = snap.audio.copy(availableEqPresets = presets))
-                }
-                "audiosettings.onBass", "audiosettings.requestBass" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(bass = p.int("step") ?: p.int("bass") ?: snap.audio.bass)
-                )
-                "audiosettings.onMid", "audiosettings.requestMid" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(mid = p.int("step") ?: p.int("mid") ?: snap.audio.mid)
-                )
-                "audiosettings.onTreble", "audiosettings.requestTreble" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(treble = p.int("step") ?: p.int("treble") ?: snap.audio.treble)
-                )
-                "audiosettings.onBalanceFader" -> snap.copy(
-                    lastSyncedAtMs = now,
-                    audio = snap.audio.copy(
-                        balance = p.int("balance") ?: snap.audio.balance,
-                        fader = p.int("fader") ?: snap.audio.fader
-                    )
-                )
-                else -> snap
+            TelemetryJsonParser.applyIncomingRpc(snap, method, p, now)
+        }
+        // When the HU reports Power ON after initial boot delay, re-fire telemetry once
+        if (method == "common.onDeviceStatus" && now - lastPostBootSyncAtMs > 4_000L) {
+            val powerOn = (p["power"] as? JsonObject)?.get("status")?.toString() == "true"
+            if (powerOn) {
+                lastPostBootSyncAtMs = now
+                scope.launch { syncTelemetryOnly() }
             }
         }
+    }
+
+    private suspend fun syncTelemetryOnly() {
+        if (_connectionStatus.value.state != ConnectionState.CONNECTED) return
+        val telemetryMethods = listOf(
+            "vehicleinfo.requestTPMSInformation",
+            "vehicleinfo.requestAlertList",
+            "vehicleinfo.requestDashboardList",
+            "vehicleinfo.requestWirelessChargingStatus",
+            "vehicleinfo.startUpdatingDrivingRange",
+            "vehicleinfo.startUpdatingAverageEnergyEfficiency",
+            "vehicleinfo.startUpdatingInstantaneousEnergyEfficiency",
+            "vehicleinfo.startUpdatingEcoScore",
+            "vehicleinfo.startUpdatingAverageSpeed",
+            "vehicleinfo.startUpdatingDrivingTime",
+            "vehicleinfo.startUpdatingOneDrivingMileage"
+        )
+        for (m in telemetryMethods) {
+            if (_connectionStatus.value.state != ConnectionState.CONNECTED) break
+            rpc.notify(m, includeId = true)
+            delay(40)
+        }
+        rpc.emitSystemLog("Post-boot telemetry refresh sent", "${telemetryMethods.size} queries")
     }
 
     private fun getBluetoothAdapter(): BluetoothAdapter? {
         val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         return manager?.adapter
-    }
-
-    private fun JsonObject.str(key: String): String? = this[key]?.asText()
-
-    private fun JsonObject.int(key: String): Int? {
-        val el = this[key] as? JsonPrimitive ?: return null
-        return el.intOrNull ?: el.doubleOrNull?.toInt()
-    }
-
-    private fun JsonObject.bool(key: String): Boolean? {
-        val el = this[key] as? JsonPrimitive ?: return null
-        return el.booleanOrNull
-    }
-
-    private fun JsonObject.strList(key: String): List<String> {
-        val arr = this[key] as? JsonArray ?: return emptyList()
-        return arr.mapNotNull { it.asText() }
-    }
-
-    private fun JsonElement.asText(): String? {
-        val p = this as? JsonPrimitive ?: return null
-        return p.content
     }
 
     private fun BluetoothServerSocket.closeQuietly() = runCatching { close() }

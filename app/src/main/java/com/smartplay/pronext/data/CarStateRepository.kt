@@ -101,6 +101,13 @@ class CarStateRepository(private val context: Context) {
         }
     }
 
+    suspend fun readRawDataStoreDump(): Map<String, String> {
+        val prefs = context.carDataStore.data.first()
+        return prefs.asMap().entries.associate { (key, value) ->
+            key.name to value.toString()
+        }
+    }
+
     private fun persistSnapshot(value: CarSnapshot) {
         scope.launch {
             val encoded = json.encodeToString(value)

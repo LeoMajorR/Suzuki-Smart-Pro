@@ -2,7 +2,7 @@
 
 A fast, modern, offline-capable **native Kotlin + Jetpack Compose** replacement app for the stock **Maruti Suzuki SmartPlay Pro** Android remote & telemetry app (`com.msil.infotainment.da.remotecontrol`), built by reverse-engineering the Bluetooth RFCOMM/SPP OSP framing protocol and JSON-RPC 2.0 interface.
 
-> **Project Status:** Compiled, R8-shrunk, release-signed APK built (`v1.0.0`, `com.smartplay.pronext`) with unit-tested OSP framing (`OspCodecTest`). Live vehicle testing requires sideloading on an Android phone paired with a Maruti Suzuki SmartPlay Pro head unit.
+> **Project Status:** Compiled, R8-shrunk, release-signed APK built (`v2.1.0`, `com.smartplay.pronext`, `5/5` unit tests passing). Verified on live Bluetooth RFCOMM against a Maruti Suzuki `YTA/B` (`55T0`, SW `0750`, black hatch) head unit; telemetry tuning continues as new `RX` logs are captured.
 
 ---
 
@@ -17,26 +17,26 @@ The stock Flutter-based SmartPlay Pro app frequently drops its Bluetooth connect
 
 ---
 
-## Current Implemented Features (`v1.0.0`)
+## Current Implemented Features (`v2.1.0`)
 
 ### 1. Stable Bluetooth RFCOMM Service & OSP Protocol Engine
 - **OSP Binary Framing (`OspCodec` & `OspDeframer`):** Exact 12-byte Big-Endian `0xDECAFFCE` magic header, payload length, two's-complement 32-bit word checksum (`(-sum32(words)) mod 2^32`), 4-byte zero padding, and chunk-resynchronizing streaming deframer.
-- **JSON-RPC 2.0 Engine (`JsonRpcEngine`):** Request/response ID correlation with timeouts, asynchronous head-unit notification stream, and live wire packet logging.
-- **Resilient Socket Pipeline (`SmartPlayManager`, `BluetoothAclReceiver`):** Serialized coroutine `Channel` TX writer, `8192`-byte RX read loop, and automatic ACL connect/disconnect handling.
+- **Fast Non-Blocking Sync & JSON-RPC 2.0 Engine (`JsonRpcEngine`, `SmartPlayManager`):** Always sends `"params": {}` and optional `"id"` on requests/subscriptions, fires all 27 queries + 9 `startUpdating*` streams with `40ms` pacing (~1.5s total, matching Maruti's async `*.on*` notification model), auto-replies to `echo` with `onEcho`, logs `eap.connection`, and triggers a post-boot telemetry refresh when the head unit reports `power.status = true`.
+- **Real `YTA/B` + `normalizedvalue` Decoder (`TelemetryJsonParser`):** Decodes `{"normalizedvalue", "decimalplaces"}` structs (via `BigDecimal`), nested TPMS wheel objects, `hour`/`min`/`sec` driving time, `common.onVolume` `config.max` (e.g. `40`), `common.onAudioSourceList` object entries, `common.onDeviceStatus` power/display state, and `vehicleinfo.onDeviceInfo` hardware metadata.
 
-### 2. Local Persistence & Bidirectional Car Sync
-- **Vehicle Telemetry Cache (`CarSnapshot` in Jetpack `DataStore`):** Saves paired head-unit name/MAC, last-synced timestamp, fuel/range/efficiency/eco-score/average-speed/driving-time telemetry, TPMS wheel pressures, climate state, audio/media/tuner state, ambient light state, wireless charging status, and vehicle alerts locally.
-- **Saved User Profile (`SavedSyncProfile`):** Stores preferred volume, audio source, EQ preset, bass/mid/treble, ambient light toggle/brightness/color, sync toggles (`autoSyncOnConnect`, `autoPushSavedAudioOnConnect`, `autoStartTelemetryStream`), and dirty-edit tracking.
-- **Two-Way Sync Actions:**
-  - **Pull from Car (`syncWithCar`):** Queries current audio, media, tuner, TPMS, climate, ambient light, wireless charging, alerts, and EQ settings, and subscribes to live telemetry streams.
-  - **Push to Car (`pushSavedProfileToCar`):** Applies your saved volume, source, EQ preset, bass/mid/treble, and ambient lighting settings back to the head unit.
-  - **Snapshot Car -> Profile & Reset Cache:** Capture live car settings into your reusable local profile or clear cached data.
+### 2. Local Persistence, Wire-Log Storage & 1-Tap JSON Export
+- **Vehicle Telemetry Cache (`CarSnapshot` & `DeviceInfoState` in Jetpack `DataStore`):** Saves paired head-unit info, model/firmware metadata, fuel/range/efficiency/eco-score/speed/driving-time telemetry, TPMS wheel pressures, climate state, audio/media/tuner state, ambient light state, wireless charging status, and vehicle alerts locally.
+- **Persistent Wire Logs & Diagnostics Export (`WireLogStore`, `DiagnosticExporter`):** Writes TX/RX/SYS JSON frames to `filesDir/smartplay_wire_logs.jsonl` across disconnects/restarts, and exports a complete JSON bundle (including raw `DataStore` keys + wire logs) via **`Share JSON`** (`FileProvider` share sheet) or **`Save File`**.
+- **Saved User Profile (`SavedSyncProfile`) & Control Safety:** Stores View-Only & per-category control toggles (`viewOnlyMode`, `allowVolumeControl`, `allowClimateControl`, `allowAmbientControl`), selected Maruti model, sync automation toggles, and preferred audio/ambient settings.
 
-### 3. Four-Tab Modern Automotive UI
-- **Cockpit:** Connection/sync status, driving range, average & instantaneous fuel efficiency, Eco Score, average speed, driving time, trip mileage, wireless charging status, 4-wheel TPMS pressures, climate readout, and vehicle alerts.
-- **Media:** Audio source switcher (`fm`, `am`, `bluetooth`, `usb`, `avoff`), playback controls (`Play`/`Pause`/`Next`/`Prev`, Repeat/Shuffle), and radio tuner controls (`Seek -`, `Step -`, `Step +`, `Seek +`, presets `P1`–`P6`).
-- **Audio & Cabin:** Live/saved volume slider & mute, EQ preset selector, Bass/Mid/Treble controls, Balance/Fader sliders, and cabin ambient light toggle, brightness, and color selector.
-- **Sync & Logs:** Pull/Push sync controls, sync automation toggles, raw **RPC Method / Params JSON** packet tester (`Send Framed Packet`), and live TX/RX/SYS wire inspector.
+### 3. Modern Obsidian Cockpit UI & All 9 SmartPlay Pro / Pro+ Maruti Cars
+- **Auto-Detected 3D Car Garage (`MarutiCatalog`):** Includes all 9 Maruti Suzuki SmartPlay Pro / Pro+ models — **NEXA** (`Baleno`, `Fronx`, `Grand Vitara`, `Jimny`, `XL6`) and **ARENA** (`Swift`, `Dzire`, `Brezza`, `Ertiga`) — with 8 optimized dark-studio 3D renders (4 hero 3/4 views + 4 matching top-down TPMS chassis views). Automatically prompts **`Select Your Maruti`** (filterable by `All` / `NEXA` / `ARENA` with `MATCH` suggestions) whenever the car is undetected or ambiguous (e.g., `YTA/B` hatch).
+- **View-Only Mode (Default ON):** Locks all car write actions out of the box (showing a `VIEW ONLY` badge in the header) so you can safely view live car info; unlock **Volume & Audio**, **AC / Climate**, or **Ambient Light** controls individually in **Settings**.
+- **Four-Tab Material 3 Compose UI:**
+  - **Cockpit:** Auto-detected 3D car hero card with Range / Avg Eff. / Eco Score strip, animated radial arc cluster gauges, interactive top-down 3D TPMS chassis view, audio/climate/Qi status cards, and alerts.
+  - **Media:** Now playing, progress bar, repeat/shuffle status, and playback/tuner controls (unlocked when View-Only Mode is disabled).
+  - **Cabin:** Audio/EQ/tone, AC climate, and ambient lighting readouts (with sliders/toggles unlocked individually via Settings).
+  - **Settings:** Control safety & View-Only toggles, Maruti Garage & Avatar picker, 1-tap `Share JSON` / `Save File` export, sync automation, raw packet tester, and persistent TX/RX/SYS wire inspector.
 
 ---
 
@@ -63,14 +63,17 @@ app/src/main/java/com/smartplay/pronext/
 │   ├── SmartPlayManager.kt            # RFCOMM server, TX/RX loops, auto-sync, RPC state reducer
 │   └── SmartPlayService.kt            # Foreground service (connectedDevice)
 ├── data/
-│   ├── CarModels.kt                   # @Serializable telemetry, climate, media, tuner & sync models
-│   └── CarStateRepository.kt          # DataStore<Preferences> persistence
+│   ├── CarModels.kt                   # @Serializable telemetry, device info, climate & settings models
+│   ├── CarStateRepository.kt          # DataStore<Preferences> persistence & raw dump
+│   ├── DiagnosticExporter.kt          # Persistent WireLogStore (JSONL) & Share/Save JSON exporter
+│   ├── MarutiCatalog.kt               # All 9 SmartPlay Pro/Pro+ Maruti models & auto-detection
+│   └── TelemetryJsonParser.kt         # normalizedvalue, hour:min:sec, TPMS & YTA/B JSON decoder
 ├── protocol/
 │   ├── OspCodec.kt                    # 0xDECAFFCE framing, checksum & streaming OspDeframer
-│   └── JsonRpcEngine.kt               # JSON-RPC 2.0 request correlation & wire logging
+│   └── JsonRpcEngine.kt               # JSON-RPC 2.0 request/notify framing & wire logging
 └── ui/
-    ├── theme/Theme.kt                 # Dark automotive Material 3 palette
-    └── SmartPlayScreen.kt             # Cockpit, Media, Audio & Cabin, Sync & Logs tabs
+    ├── theme/Theme.kt                 # Obsidian EV cockpit Material 3 palette
+    └── SmartPlayScreen.kt             # Cockpit, Media, Cabin, Settings & Maruti picker dialog
 ```
 
 ---
@@ -80,9 +83,10 @@ app/src/main/java/com/smartplay/pronext/
 Many capabilities supported by the Maruti Suzuki head-unit JSON-RPC protocol are already mapped and ready to be built next:
 
 ### Visual & Modern UI Upgrades
-- [ ] **Custom Car Hero Visuals & Garage Profiles:** Body-style car artwork (`HATCH`, `SUV`, `SEDAN`, `MPV`, `YED` from `cartype`/`carcolor`) plus user-uploaded car photo from phone gallery and multi-car profiles.
-- [ ] **Interactive Top-Down Chassis View:** Visual car silhouette showing live 4-wheel TPMS PSI badges, open door highlights (`doorajar`), and seatbelt status (`driverseatbelt` / `passengerseatbelt`).
-- [ ] **Animated Radial/Arc Cluster Gauges:** Efficiency, Eco Score, and live ambient-light color-synced dashboard theme.
+- [x] **3D Car Hero Visuals & All 9 SmartPlay Pro / Pro+ Maruti Models:** Studio renders for Hatchback, SUV, Sedan, and MPV with auto-detection and fallback picker dialog.
+- [x] **Interactive Top-Down TPMS Chassis View:** Body-style-matched overhead 3D silhouette with live FL/FR/RL/RR tire pressure callouts.
+- [x] **Animated Radial/Arc Cluster Gauges:** Efficiency & Eco Score gauges inside an obsidian glass cockpit UI.
+- [ ] **Door Ajar / Seatbelt Overlays & Custom Gallery Photo:** Highlight open doors/seatbelts on the chassis graphic and allow uploading a personal car photo.
 - [ ] **Landscape / Drive Mode UI & Android Home Widget:** High-contrast dashboard mount layout and glanceable parked Range/TPMS widget.
 
 ### Additional Head-Unit Protocol Features

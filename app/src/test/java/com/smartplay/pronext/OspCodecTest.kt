@@ -1,7 +1,18 @@
 package com.smartplay.pronext
 
+import com.smartplay.pronext.data.CarSnapshot
+import com.smartplay.pronext.data.DeviceInfoState
+import com.smartplay.pronext.data.MarutiCatalog
+import com.smartplay.pronext.data.SavedSyncProfile
+import com.smartplay.pronext.data.TelemetryJsonParser
+import com.smartplay.pronext.protocol.JsonRpcEngine
 import com.smartplay.pronext.protocol.OspCodec
 import com.smartplay.pronext.protocol.OspDeframer
+import com.smartplay.pronext.protocol.WireLogEntry
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -35,5 +46,129 @@ class OspCodecTest {
             deframer.feed(chunk).forEach { results += it.json }
         }
         assertEquals(listOf(json), results)
+    }
+
+    @Test
+    fun wireLogEntrySerializesAndJsonRpcIncludesParamsAndOptionalId() = runBlocking {
+        val sentFrames = mutableListOf<ByteArray>()
+        val rpc = JsonRpcEngine { frame ->
+            sentFrames += frame
+            true
+        }
+        assertTrue(rpc.notify("vehicleinfo.startUpdatingDrivingRange", includeId = true))
+        val decoded = OspDeframer().feed(sentFrames.single()).single().json
+        assertTrue(decoded.contains(""""id":1"""))
+        assertTrue(decoded.contains(""""params":{}"""))
+
+        val entry = WireLogEntry(123456L, "TX", "test", decoded)
+        val roundTrip = Json.decodeFromString<WireLogEntry>(Json.encodeToString(entry))
+        assertEquals(entry, roundTrip)
+    }
+
+    @Test
+    fun telemetryParserDecodesNormalizedValueTpmsAndDrivingTime() {
+        val avgEffObj = Json.parseToJsonElement(
+            """{"value":{"normalizedvalue":184,"decimalplaces":1},"unit":"km/l"}"""
+        ).jsonObject
+        val rangeObj = Json.parseToJsonElement(
+            """{"value":{"normalizedvalue":412,"decimalplaces":0},"unit":"km"}"""
+        ).jsonObject
+        val tpmsObj = Json.parseToJsonElement(
+            """{
+                "unit":"kpa",
+                "cartype":"hatchback",
+                "carcolor":"black",
+                "frontleftwheel":{"value":{"normalizedvalue":228,"decimalplaces":0},"low":false},
+                "frontrightwheel":{"value":{"normalizedvalue":231,"decimalplaces":0},"low":false},
+                "rearleftwheel":{"value":{"normalizedvalue":220,"decimalplaces":0},"low":false},
+                "rearrightwheel":{"value":{"normalizedvalue":221,"decimalplaces":0},"low":true}
+            }"""
+        ).jsonObject
+        val timeObj = Json.parseToJsonElement(
+            """{"hour":1,"min":24,"sec":9}"""
+        ).jsonObject
+        val acObj = Json.parseToJsonElement(
+            """{"temperature":{"normalizedvalue":235,"decimalplaces":1},"fanvalue":4,"switchstatus":true}"""
+        ).jsonObject
+
+        var snap = CarSnapshot()
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onAverageEnergyEfficiency", avgEffObj, 100L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onDrivingRange", rangeObj, 101L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onTPMSInformation", tpmsObj, 102L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onDrivingTime", timeObj, 103L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onACPAGEInformation", acObj, 104L)
+
+        assertEquals("18.4", snap.telemetry.avgEfficiency)
+        assertEquals("km/l", snap.telemetry.efficiencyUnit)
+        assertEquals("412", snap.telemetry.drivingRange)
+        assertEquals("228", snap.telemetry.tpms.frontLeft)
+        assertEquals("231", snap.telemetry.tpms.frontRight)
+        assertEquals("220", snap.telemetry.tpms.rearLeft)
+        assertEquals("221", snap.telemetry.tpms.rearRight)
+        assertEquals("01:24:09", snap.telemetry.drivingTime)
+        assertEquals("23.5", snap.climate.temperature)
+        assertEquals(4, snap.climate.fanSpeed)
+        assertTrue(snap.climate.acSwitch)
+    }
+
+    @Test
+    fun telemetryParserHandlesRealYtaBHeadUnitFrames() {
+        val volObj = Json.parseToJsonElement(
+            """{"volume":0,"config":{"min":0,"max":40,"step":1},"available":true}"""
+        ).jsonObject
+        val srcObj = Json.parseToJsonElement(
+            """{"list":[{"source":"fm","available":true},{"source":"am","available":true},{"source":"drm","available":true},{"source":"avoff","available":true},{"source":"usb","available":false},{"source":"bluetooth","available":false},{"source":"connect","available":true}]}"""
+        ).jsonObject
+        val statusObj = Json.parseToJsonElement(
+            """{"power":{"status":true,"available":true},"display":{"status":true,"available":true}}"""
+        ).jsonObject
+        val infoObj = Json.parseToJsonElement(
+            """{"partno":"55T0","serialno":"0000000","audioserialno":"","softwareversion":"0750","colortheme":"black","audiorange":"separate","soundsystem":"non","acavailable":false,"cartype":"hatch","model":"YTA\/B","seatlayout":"2\/3","premiumsoundavailable":false}"""
+        ).jsonObject
+
+        var snap = CarSnapshot()
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "common.onVolume", volObj, 200L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "common.onAudioSourceList", srcObj, 201L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "common.onDeviceStatus", statusObj, 202L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onDeviceInfo", infoObj, 203L)
+
+        assertEquals(0, snap.audio.volume)
+        assertEquals(40, snap.audio.maxVolume)
+        assertEquals(listOf("fm", "am", "drm", "avoff", "usb", "bluetooth", "connect"), snap.audio.availableSources)
+        assertEquals("Power ON • Display ON", snap.deviceStatus)
+        assertEquals("YTA/B", snap.deviceInfo.model)
+        assertEquals("55T0", snap.deviceInfo.partNo)
+        assertEquals("0750", snap.deviceInfo.softwareVersion)
+        assertEquals("hatch", snap.deviceInfo.carType)
+        assertEquals("black", snap.deviceInfo.colorTheme)
+        assertEquals("hatch", snap.telemetry.tpms.carType)
+        assertEquals("black", snap.telemetry.tpms.carColor)
+    }
+
+    @Test
+    fun marutiCatalogCoversSmartPlayProModelsAndPromptsWhenUndetectedOrAmbiguous() {
+        assertEquals(9, MarutiCatalog.allModels.size)
+
+        // Unknown / not connected yet -> asks user to pick
+        val unknown = MarutiCatalog.resolve(CarSnapshot(), SavedSyncProfile())
+        assertTrue(unknown.needsUserSelection)
+
+        // Ambiguous YTA/B hatch -> suggests hatchback match and asks user to confirm
+        val ytaSnap = CarSnapshot(deviceInfo = DeviceInfoState(model = "YTA/B", carType = "hatch", colorTheme = "black"))
+        val ytaRes = MarutiCatalog.resolve(ytaSnap, SavedSyncProfile())
+        assertTrue(ytaRes.needsUserSelection)
+        assertTrue(ytaRes.suggestedModels.any { it.id == "baleno" })
+
+        // Unique code YSD sedan -> auto-detects Dzire without prompting
+        val dzireSnap = CarSnapshot(deviceInfo = DeviceInfoState(model = "YSD", carType = "sedan"))
+        val dzireRes = MarutiCatalog.resolve(dzireSnap, SavedSyncProfile())
+        assertEquals("dzire", dzireRes.model?.id)
+        assertTrue(dzireRes.autoDetected)
+        assertTrue(!dzireRes.needsUserSelection)
+
+        // Explicit user pick -> clears prompt and uses chosen Maruti avatar
+        val manual = MarutiCatalog.resolve(ytaSnap, SavedSyncProfile(selectedMarutiModelId = "fronx", hasConfirmedCarAvatar = true))
+        assertEquals("fronx", manual.model?.id)
+        assertTrue(!manual.needsUserSelection)
     }
 }

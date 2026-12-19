@@ -93,11 +93,25 @@ data class VehicleAlertItem(
 )
 
 @Serializable
+data class DeviceInfoState(
+    val model: String = "",
+    val partNo: String = "",
+    val softwareVersion: String = "",
+    val carType: String = "",
+    val colorTheme: String = "",
+    val soundSystem: String = "",
+    val seatLayout: String = "",
+    val acAvailable: Boolean = false,
+    val premiumSoundAvailable: Boolean = false
+)
+
+@Serializable
 data class CarSnapshot(
     val pairedDeviceName: String = "",
     val pairedDeviceMac: String = "",
     val lastSyncedAtMs: Long = 0L,
     val deviceStatus: String = "Disconnected",
+    val deviceInfo: DeviceInfoState = DeviceInfoState(),
     val audio: AudioState = AudioState(),
     val telemetry: TelemetryState = TelemetryState(),
     val climate: ClimateState = ClimateState(),
@@ -112,6 +126,14 @@ data class SavedSyncProfile(
     val autoSyncOnConnect: Boolean = true,
     val autoPushSavedAudioOnConnect: Boolean = false,
     val autoStartTelemetryStream: Boolean = true,
+    val viewOnlyMode: Boolean = true,
+    val allowVolumeControl: Boolean = false,
+    val allowClimateControl: Boolean = false,
+    val allowAmbientControl: Boolean = false,
+    val carAvatarOverride: String = "auto", // auto | hatchback | suv | sedan | mpv
+    val selectedMarutiModelId: String = "", // baleno | fronx | grand_vitara | jimny | xl6 | swift | dzire | brezza | ertiga
+    val hasConfirmedCarAvatar: Boolean = false,
+    val carDisplayName: String = "",
     val preferredVolume: Int = 12,
     val preferredSource: String = "bluetooth",
     val preferredEqPreset: String = "Flat",

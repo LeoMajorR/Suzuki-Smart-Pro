@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -12,7 +13,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -22,6 +22,7 @@ data class RpcNotification(
     val params: JsonObject
 )
 
+@Serializable
 data class WireLogEntry(
     val timestampMs: Long,
     val direction: String, // "TX", "RX", "SYS"
@@ -61,9 +62,7 @@ class JsonRpcEngine(
             put("jsonrpc", "2.0")
             put("id", id)
             put("method", method)
-            if (params != null) {
-                put("params", params)
-            }
+            put("params", params ?: JsonObject(emptyMap()))
         }
         val jsonText = payloadObj.toString()
         val deferred = CompletableDeferred<JsonObject>()
@@ -82,29 +81,48 @@ class JsonRpcEngine(
         return response
     }
 
-    suspend fun notify(method: String, params: JsonObject? = null): Boolean {
+    suspend fun notify(
+        method: String,
+        params: JsonObject? = null,
+        includeId: Boolean = false
+    ): Boolean {
+        val id = if (includeId) nextId.getAndIncrement() else null
         val payloadObj = buildJsonObject {
             put("jsonrpc", "2.0")
-            put("method", method)
-            if (params != null) {
-                put("params", params)
+            if (id != null) {
+                put("id", id)
             }
+            put("method", method)
+            put("params", params ?: JsonObject(emptyMap()))
         }
         val jsonText = payloadObj.toString()
         val frame = OspCodec.encodeFrame(jsonText)
-        _logs.tryEmit(WireLogEntry(System.currentTimeMillis(), "TX", method, jsonText))
+        val label = if (id != null) "$method (id=$id)" else method
+        _logs.tryEmit(WireLogEntry(System.currentTimeMillis(), "TX", label, jsonText))
         return sendRawFrame(frame)
     }
 
-    fun onIncomingJson(rawJson: String, checksumValid: Boolean) {
+    suspend fun respond(id: Int, result: JsonObject = JsonObject(emptyMap())): Boolean {
+        val payloadObj = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("result", result)
+        }
+        val jsonText = payloadObj.toString()
+        val frame = OspCodec.encodeFrame(jsonText)
+        _logs.tryEmit(WireLogEntry(System.currentTimeMillis(), "TX", "Response (id=$id)", jsonText))
+        return sendRawFrame(frame)
+    }
+
+    fun onIncomingJson(rawJson: String, checksumValid: Boolean, rawPayloadSize: Int = 0) {
         val parsed = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull()
         if (parsed == null) {
             _logs.tryEmit(
                 WireLogEntry(
                     System.currentTimeMillis(),
                     "RX",
-                    "Non-JSON frame (${rawJson.length} chars, csum=${if (checksumValid) "ok" else "warn"})",
-                    rawJson.take(300)
+                    "Non-JSON frame ($rawPayloadSize B, csum=${if (checksumValid) "ok" else "warn"})",
+                    rawJson.take(500)
                 )
             )
             return
@@ -113,17 +131,26 @@ class JsonRpcEngine(
         val method = (parsed["method"] as? JsonPrimitive)?.content
         val id = (parsed["id"] as? JsonPrimitive)?.intOrNull
 
-        if (id != null && method == null) {
-            val summary = if (parsed.containsKey("error")) "Response error (id=$id)" else "Response ok (id=$id)"
+        if (id != null && (method == null || parsed.containsKey("result") || parsed.containsKey("error"))) {
+            val summary = if (parsed.containsKey("error")) {
+                "Response error (id=$id, csum=${if (checksumValid) "ok" else "warn"})"
+            } else {
+                "Response ok (id=$id, csum=${if (checksumValid) "ok" else "warn"})"
+            }
             _logs.tryEmit(WireLogEntry(System.currentTimeMillis(), "RX", summary, rawJson))
             pending.remove(id)?.complete(parsed)
-            return
+            if (method == null) return
         }
 
         if (method != null) {
-            val paramsObj = extractObject(parsed["params"]) ?: JsonObject(emptyMap())
+            val paramsObj = extractObject(parsed["params"]) ?: extractObject(parsed["result"]) ?: JsonObject(emptyMap())
             _logs.tryEmit(WireLogEntry(System.currentTimeMillis(), "RX", method, rawJson))
+            if (method == "echo" && id != null) {
+                // Reply asynchronously handled by caller notification collector if needed
+            }
             _notifications.tryEmit(RpcNotification(method, paramsObj))
+        } else {
+            _logs.tryEmit(WireLogEntry(System.currentTimeMillis(), "RX", "JSON frame (no method/id)", rawJson))
         }
     }
 

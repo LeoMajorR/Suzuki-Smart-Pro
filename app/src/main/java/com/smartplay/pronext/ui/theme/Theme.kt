@@ -9,21 +9,25 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
-val CockpitBg = Color(0xFF0A0E17)
-val CockpitSurface = Color(0xFF131B2B)
-val CockpitSurfaceAlt = Color(0xFF1A2438)
-val CockpitBorder = Color(0xFF26334D)
-val CyanAccent = Color(0xFF00D2FF)
-val SportAmber = Color(0xFFFF6B35)
-val EmeraldOk = Color(0xFF22C55E)
-val RoseAlert = Color(0xFFFB7185)
-val TextPrimary = Color(0xFFF1F5F9)
-val TextMuted = Color(0xFF94A3B8)
+val CockpitBg = Color(0xFF05080F)
+val CockpitBgBottom = Color(0xFF0B1324)
+val CockpitSurface = Color(0xFF0E1628)
+val CockpitSurfaceAlt = Color(0xFF152038)
+val CockpitSurfaceGlass = Color(0xCC101A2E)
+val CockpitBorder = Color(0xFF20304D)
+val CockpitBorderGlow = Color(0xFF2B4B74)
+val CyanAccent = Color(0xFF00D4FF)
+val EmeraldOk = Color(0xFF10E69A)
+val SportAmber = Color(0xFFFF9F43)
+val RoseAlert = Color(0xFFFF5A79)
+val VioletGlow = Color(0xFF7C5CFF)
+val TextPrimary = Color(0xFFF3F6FC)
+val TextMuted = Color(0xFF8B9BB5)
 
 private val CockpitColorScheme = darkColorScheme(
     primary = CyanAccent,
-    onPrimary = Color(0xFF04131D),
-    secondary = SportAmber,
+    onPrimary = Color(0xFF03131E),
+    secondary = VioletGlow,
     onSecondary = Color.White,
     tertiary = EmeraldOk,
     background = CockpitBg,
@@ -37,8 +41,22 @@ private val CockpitColorScheme = darkColorScheme(
 )
 
 private val CockpitTypography = Typography(
-    headlineSmall = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
-    titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
+    headlineMedium = TextStyle(
+        fontSize = 28.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.5).sp,
+        fontFeatureSettings = "tnum"
+    ),
+    headlineSmall = TextStyle(
+        fontSize = 22.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = (-0.3).sp
+    ),
+    titleMedium = TextStyle(
+        fontSize = 16.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.1).sp
+    ),
     bodyMedium = TextStyle(fontSize = 14.sp),
     labelMedium = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium)
 )
