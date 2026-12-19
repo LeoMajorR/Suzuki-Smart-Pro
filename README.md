@@ -2,7 +2,7 @@
 
 A fast, modern, offline-capable **native Kotlin + Jetpack Compose** replacement app for the stock **Maruti Suzuki SmartPlay Pro** Android remote & telemetry app (`com.msil.infotainment.da.remotecontrol`), built by reverse-engineering the Bluetooth RFCOMM/SPP OSP framing protocol and JSON-RPC 2.0 interface.
 
-> **Project Status:** Compiled, R8-shrunk, release-signed APK built (`v2.1.0`, `com.smartplay.pronext`, `5/5` unit tests passing). Verified on live Bluetooth RFCOMM against a Maruti Suzuki `YTA/B` (`55T0`, SW `0750`, black hatch) head unit; telemetry tuning continues as new `RX` logs are captured.
+> **Project Status:** Compiled, R8-shrunk, release-signed APK built (`v2.4.0`, `com.smartplay.pronext`, `7/7` unit tests passing). Verified on live Bluetooth RFCOMM against a Maruti Suzuki `YTA/B` (`55T0`, SW `0750`, black hatch) head unit; Android Auto, Home Widget, and new telemetry modules await live in-car testing on `v2.4.0`.
 
 ---
 
@@ -17,7 +17,7 @@ The stock Flutter-based SmartPlay Pro app frequently drops its Bluetooth connect
 
 ---
 
-## Current Implemented Features (`v2.1.0`)
+## Current Implemented Features (`v2.4.0`)
 
 ### 1. Stable Bluetooth RFCOMM Service & OSP Protocol Engine
 - **OSP Binary Framing (`OspCodec` & `OspDeframer`):** Exact 12-byte Big-Endian `0xDECAFFCE` magic header, payload length, two's-complement 32-bit word checksum (`(-sum32(words)) mod 2^32`), 4-byte zero padding, and chunk-resynchronizing streaming deframer.
@@ -30,13 +30,16 @@ The stock Flutter-based SmartPlay Pro app frequently drops its Bluetooth connect
 - **Saved User Profile (`SavedSyncProfile`) & Control Safety:** Stores View-Only & per-category control toggles (`viewOnlyMode`, `allowVolumeControl`, `allowClimateControl`, `allowAmbientControl`), selected Maruti model, sync automation toggles, and preferred audio/ambient settings.
 
 ### 3. Modern Obsidian Cockpit UI & All 9 SmartPlay Pro / Pro+ Maruti Cars
-- **Auto-Detected 3D Car Garage (`MarutiCatalog`):** Includes all 9 Maruti Suzuki SmartPlay Pro / Pro+ models — **NEXA** (`Baleno`, `Fronx`, `Grand Vitara`, `Jimny`, `XL6`) and **ARENA** (`Swift`, `Dzire`, `Brezza`, `Ertiga`) — with 8 optimized dark-studio 3D renders (4 hero 3/4 views + 4 matching top-down TPMS chassis views). Automatically prompts **`Select Your Maruti`** (filterable by `All` / `NEXA` / `ARENA` with `MATCH` suggestions) whenever the car is undetected or ambiguous (e.g., `YTA/B` hatch).
+- **Auto-Detected 3D Car Garage (`MarutiCatalog`):** Includes all 9 Maruti Suzuki SmartPlay Pro / Pro+ models — **NEXA** (`Baleno`, `Fronx`, `Grand Vitara`, `Jimny`, `XL6`) and **ARENA** (`Swift`, `Dzire`, `Brezza`, `Ertiga`) — with exact studio 3D renders for `Baleno`, `Fronx`, and `Grand Vitara`, body-style fallback studio renders, custom gallery photo upload, and automatic `Select Your Maruti` prompting when undetected or ambiguous (e.g., `YTA/B` hatch).
+- **Graceful "No TPMS" Support:** Filters invalid TPMS sentinels (`65535`, `65534`, `32767`, `-32768`, `-1`), displays a clean **"No TPMS"** chassis overlay for non-TPMS variants (like Fronx Delta+), and offers `Auto` / `No TPMS` / `Wheels` override in Settings.
+- **First-Time Setup Tutorial:** 5-step guided onboarding dialog (`?` Help button in header) covering force-stopping the stock app, pairing, Bluetooth permissions, View-Only Mode, and diagnostics export.
+- **Android Auto & Home Screen Widget:** `SmartPlayCarAppService` (`androidx.car.app:app:1.4.0`, category `IOT`) renders 5 live-updating car screens (Dashboard, TPMS & Vehicle Info, Alerts & Doors, Trip History, Audio & Cabin), plus a dark-obsidian `SmartPlayWidgetProvider` home widget for parked telemetry.
 - **View-Only Mode (Default ON):** Locks all car write actions out of the box (showing a `VIEW ONLY` badge in the header) so you can safely view live car info; unlock **Volume & Audio**, **AC / Climate**, or **Ambient Light** controls individually in **Settings**.
-- **Four-Tab Material 3 Compose UI:**
-  - **Cockpit:** Auto-detected 3D car hero card with Range / Avg Eff. / Eco Score strip, animated radial arc cluster gauges, interactive top-down 3D TPMS chassis view, audio/climate/Qi status cards, and alerts.
-  - **Media:** Now playing, progress bar, repeat/shuffle status, and playback/tuner controls (unlocked when View-Only Mode is disabled).
-  - **Cabin:** Audio/EQ/tone, AC climate, and ambient lighting readouts (with sliders/toggles unlocked individually via Settings).
-  - **Settings:** Control safety & View-Only toggles, Maruti Garage & Avatar picker, 1-tap `Share JSON` / `Save File` export, sync automation, raw packet tester, and persistent TX/RX/SYS wire inspector.
+- **Four-Tab Material 3 Compose UI + Landscape Drive Mode:**
+  - **Cockpit:** Auto-detected 3D car hero card, animated radial arc cluster gauges, interactive top-down 3D TPMS chassis view with door/hood/boot/seatbelt alert overlays, Hybrid/EV Energy Flow visualizer, Trip & Refuel History bar charts with CSV export, and automatic 2-column **Landscape Drive Mode**.
+  - **Media:** Now playing, progress bar, repeat/shuffle status, tuner seek/step + Auto-Store scanner, station list chips, and USB folder browser.
+  - **Cabin:** Audio/EQ/tone, interactive 2D Balance/Fader cabin pad, 13-band (`16 Hz–16 kHz`) custom EQ + Pro DSP toggles (`SurroundSense`, `BassExciter`, `AGC`, `SoundRestorer`, `Ambience`, `Volume Smoother`, `Focus`), Auto AC controls (`A/C`, `AUTO`, `OFF`, `Mode`, `Temp +/-`, `Fan +/-`), and ambient lighting.
+  - **Settings:** Control safety & View-Only toggles, Maruti Garage & Avatar picker (`TPMS Display`, custom photo), Speed Limit & alert warning toggles, HU display ON/OFF toggle, Raw CAN Signal Monitor, Android Auto & widget guide, 1-tap `Share JSON` / `Save File` export, sync automation, raw packet tester, and persistent TX/RX/SYS wire inspector.
 
 ---
 
@@ -58,22 +61,27 @@ app/src/main/java/com/smartplay/pronext/
 ├── MainActivity.kt                    # Runtime BLUETOOTH_CONNECT & POST_NOTIFICATIONS handling
 ├── SmartPlayApp.kt                    # Application container
 ├── SmartPlayViewModel.kt              # UI state & actions bridge
+├── auto/
+│   └── SmartPlayCarAppService.kt      # Android Auto CarAppService (IOT) & 5 telemetry screens
 ├── bluetooth/
-│   ├── BluetoothAclReceiver.kt        # ACL_CONNECTED / ACL_DISCONNECTED broadcast receiver
-│   ├── SmartPlayManager.kt            # RFCOMM server, TX/RX loops, auto-sync, RPC state reducer
-│   └── SmartPlayService.kt            # Foreground service (connectedDevice)
+│   ├── BluetoothAclReceiver.kt        # Filtered Maruti/Suzuki ACL_CONNECTED receiver
+│   ├── SmartPlayManager.kt            # RFCOMM server, syncMutex, backoff, auto-sync & RPC reducer
+│   └── SmartPlayService.kt            # Foreground service (connectedDevice) + BT state recovery
 ├── data/
-│   ├── CarModels.kt                   # @Serializable telemetry, device info, climate & settings models
+│   ├── CarModels.kt                   # @Serializable telemetry, DSP, history, CAN & settings models
 │   ├── CarStateRepository.kt          # DataStore<Preferences> persistence & raw dump
-│   ├── DiagnosticExporter.kt          # Persistent WireLogStore (JSONL) & Share/Save JSON exporter
+│   ├── DiagnosticExporter.kt          # Persistent WireLogStore (JSONL), JSON & history CSV export
 │   ├── MarutiCatalog.kt               # All 9 SmartPlay Pro/Pro+ Maruti models & auto-detection
-│   └── TelemetryJsonParser.kt         # normalizedvalue, hour:min:sec, TPMS & YTA/B JSON decoder
+│   └── TelemetryJsonParser.kt         # normalizedvalue, TPMS sentinels, DSP, history, CAN & YTA/B decoder
 ├── protocol/
 │   ├── OspCodec.kt                    # 0xDECAFFCE framing, checksum & streaming OspDeframer
 │   └── JsonRpcEngine.kt               # JSON-RPC 2.0 request/notify framing & wire logging
+├── widget/
+│   └── SmartPlayWidgetProvider.kt     # Parked Range/Efficiency/Eco Home Screen widget
 └── ui/
     ├── theme/Theme.kt                 # Obsidian EV cockpit Material 3 palette
-    └── SmartPlayScreen.kt             # Cockpit, Media, Cabin, Settings & Maruti picker dialog
+    ├── CockpitExtras.kt               # Energy flow, history charts, 13-band EQ/DSP, CAN, overlays
+    └── SmartPlayScreen.kt             # Cockpit, Landscape Drive Mode, Media, Cabin, Settings & tutorial
 ```
 
 ---
@@ -86,17 +94,19 @@ Many capabilities supported by the Maruti Suzuki head-unit JSON-RPC protocol are
 - [x] **3D Car Hero Visuals & All 9 SmartPlay Pro / Pro+ Maruti Models:** Studio renders for Hatchback, SUV, Sedan, and MPV with auto-detection and fallback picker dialog.
 - [x] **Interactive Top-Down TPMS Chassis View:** Body-style-matched overhead 3D silhouette with live FL/FR/RL/RR tire pressure callouts.
 - [x] **Animated Radial/Arc Cluster Gauges:** Efficiency & Eco Score gauges inside an obsidian glass cockpit UI.
-- [ ] **Door Ajar / Seatbelt Overlays & Custom Gallery Photo:** Highlight open doors/seatbelts on the chassis graphic and allow uploading a personal car photo.
-- [ ] **Landscape / Drive Mode UI & Android Home Widget:** High-contrast dashboard mount layout and glanceable parked Range/TPMS widget.
+- [x] **Door Ajar / Seatbelt Overlays & Custom Gallery Photo:** Highlight open doors/seatbelts on the chassis graphic and allow uploading a personal car photo.
+- [x] **Landscape / Drive Mode UI & Android Home Widget:** High-contrast dashboard mount layout and glanceable parked Range/TPMS widget.
+- [x] **Android Auto Support (`androidx.car.app`):** Companion car screens for Dashboard, TPMS / No TPMS, Alerts, Trip History, and Audio/Cabin.
 
 ### Additional Head-Unit Protocol Features
-- [ ] **Interactive Auto AC Controls:** Live temperature +/-, fan speed +/-, AC/Auto/Off, and climate mode controls (`vehicleinfo.requestAC`, `requestAutoAC`, `changeTempraturePlus`/`Minus`, `changeFanSpeedPlus`/`Minus`).
-- [ ] **Hybrid / EV Energy Flow Visualizer:** Real-time Engine ↔ Motor ↔ Battery ↔ Tire flow (`vehicleinfo.startUpdatingEnergyFlow`).
-- [ ] **Trip & Refuel History Charts:** Pull & archive `EnergyEfficiencyHistoryPerTrip`/`PerRefuel`, `ECOScoreHistoryPerTrip`/`PerRefuel`, and `AverageSpeedHistory` into an offline trip journal with export (CSV/JSON).
-- [ ] **13-Band Custom EQ & Pro DSP Controls:** Graphic equalizer (`16 Hz`–`16 kHz`), 2D touch Balance/Fader cabin pad, `SurroundSense`, `BassExciter`, `AGC`, `SoundRestorer`, `Ambience`, and `Focus` (Driver/Front/All).
-- [ ] **Speed Limit & Alert Settings Sync:** Configure `SpeedLimitAlert` and individual warning toggles (`lowfuel`, `lowcng`, `doorajar`, `tpms`, `freezeroad`, `alertvoiceprompts`).
-- [ ] **Full USB Folder Browser, Album Art & Tuner Station Scanner:** Directory browsing (`media.requestListPath`/`requestSubfolder`), track scrubbing, album art transfer (`media.requestImageData`), and full `tuner.startAutoStore` / `requestStationList`.
-- [ ] **Display Standby & Raw CAN Signal Monitor:** `common.displayOn`/`displayOff` night toggle and `vehicleinfo.subscribeCANData` diagnostics.
+- [x] **Interactive Auto AC Controls:** Live temperature +/-, fan speed +/-, AC/Auto/Off, and climate mode controls (`vehicleinfo.requestAC`, `requestAutoAC`, `requestAcOFF`, `changeClimateControlMode`, `changeTempraturePlus`/`Minus`, `changeFanSpeedPlus`/`Minus`).
+- [x] **Hybrid / EV Energy Flow Visualizer:** Real-time Engine ↔ Motor ↔ Battery ↔ Tire flow (`vehicleinfo.startUpdatingEnergyFlow`).
+- [x] **Trip & Refuel History Charts:** Pull & archive `EnergyEfficiencyHistoryPerTrip`/`PerRefuel`, `ECOScoreHistoryPerTrip`/`PerRefuel`, and `AverageSpeedHistory` with bar charts and CSV export.
+- [x] **13-Band Custom EQ & Pro DSP Controls:** Graphic equalizer (`16 Hz`–`16 kHz`), 2D touch Balance/Fader cabin pad, `SurroundSense`, `BassExciter`, `AGC`, `SoundRestorer`, `Ambience`, `VolumeSmoother`, and `Focus` (Driver/Front/All).
+- [x] **Speed Limit & Alert Settings Sync:** Configure `SpeedLimitAlert` and individual warning toggles (`lowfuel`, `lowcng`, `doorajar`, `tpms`, `freezeroad`, `alertvoiceprompts`).
+- [x] **USB Folder Browser & Tuner Station Scanner:** Directory browsing (`media.requestListPath`/`requestSubfolder`/`requestPreviousDirectory`) and `tuner.startAutoStore` / `requestStationList`.
+- [x] **Display Standby & Raw CAN Signal Monitor:** `common.displayOn`/`displayOff` night toggle and `vehicleinfo.subscribeCANData` diagnostics.
+- [ ] **Remaining Studio 3D Model Renders & USB Album Art:** Exact studio renders for `Swift`, `Dzire`, `Brezza`, `Jimny`, `Ertiga`, and `XL6`, plus `media.requestImageData` album art transfer.
 
 ---
 

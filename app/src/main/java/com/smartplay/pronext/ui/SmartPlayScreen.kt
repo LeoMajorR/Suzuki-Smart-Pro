@@ -1,8 +1,12 @@
 package com.smartplay.pronext.ui
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import java.io.File
+import java.io.FileOutputStream
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -34,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.AcUnit
@@ -51,6 +56,7 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radio
@@ -94,20 +100,25 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import android.content.res.Configuration
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -131,6 +142,7 @@ import com.smartplay.pronext.data.MarutiCatalog
 import com.smartplay.pronext.data.MarutiChannel
 import com.smartplay.pronext.data.ResolvedMarutiSelection
 import com.smartplay.pronext.data.SavedSyncProfile
+import com.smartplay.pronext.data.TelemetryJsonParser
 import com.smartplay.pronext.protocol.WireLogEntry
 import com.smartplay.pronext.ui.theme.CockpitBg
 import com.smartplay.pronext.ui.theme.CockpitBgBottom
@@ -173,20 +185,67 @@ fun SmartPlayRootScreen(
     val logs by viewModel.wireLogs.collectAsStateWithLifecycle()
     var selectedTab by remember { mutableIntStateOf(0) }
     var showCarPicker by remember { mutableStateOf(false) }
+    var showTutorial by remember { mutableStateOf(false) }
     var dismissedPickerOnce by remember { mutableStateOf(false) }
+    var dismissedTutorialOnce by remember { mutableStateOf(false) }
     val carSelection = remember(snapshot.deviceInfo, snapshot.telemetry.tpms, profile) {
         MarutiCatalog.resolve(snapshot, profile)
     }
-    LaunchedEffect(carSelection.needsUserSelection, dismissedPickerOnce) {
-        if (carSelection.needsUserSelection && !dismissedPickerOnce) {
-            kotlinx.coroutines.delay(550)
-            if (carSelection.needsUserSelection && !dismissedPickerOnce) {
+    LaunchedEffect(profile.hasCompletedTutorial, dismissedTutorialOnce) {
+        if (!profile.hasCompletedTutorial && !dismissedTutorialOnce) {
+            kotlinx.coroutines.delay(500)
+            if (!profile.hasCompletedTutorial && !dismissedTutorialOnce) {
+                showTutorial = true
+            }
+        }
+    }
+    LaunchedEffect(carSelection.needsUserSelection, dismissedPickerOnce, profile.hasCompletedTutorial, showTutorial) {
+        if (profile.hasCompletedTutorial && !showTutorial && carSelection.needsUserSelection && !dismissedPickerOnce) {
+            kotlinx.coroutines.delay(450)
+            if (carSelection.needsUserSelection && !dismissedPickerOnce && !showTutorial) {
                 showCarPicker = true
             }
         }
     }
     val context = LocalContext.current
     val uiScope = rememberCoroutineScope()
+
+    val pickCarPhotoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            uiScope.launch {
+                val savedPath = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: return@runCatching null
+                        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                            ?: return@runCatching null
+                        val maxW = 960
+                        val scale = if (bmp.width > maxW) maxW.toFloat() / bmp.width else 1f
+                        val outBmp = if (scale < 1f) {
+                            Bitmap.createScaledBitmap(bmp, maxW, (bmp.height * scale).toInt().coerceAtLeast(1), true)
+                        } else bmp
+                        val target = File(context.filesDir, "custom_car_avatar.jpg")
+                        FileOutputStream(target).use { out ->
+                            outBmp.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                        }
+                        if (outBmp !== bmp) outBmp.recycle()
+                        bmp.recycle()
+                        target.absolutePath
+                    }.getOrNull()
+                }
+                if (savedPath != null) {
+                    viewModel.setCustomCarPhotoPath(savedPath)
+                    showCarPicker = false
+                    dismissedPickerOnce = true
+                    Toast.makeText(context, "Custom car photo saved", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Could not load image", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     val saveDocumentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -289,7 +348,8 @@ fun SmartPlayRootScreen(
                         }
                     },
                     onSyncNow = { viewModel.syncNow() },
-                    onQuickExport = shareExportAction
+                    onQuickExport = shareExportAction,
+                    onOpenTutorial = { showTutorial = true }
                 )
 
                 when (NavTab.entries[selectedTab]) {
@@ -311,10 +371,27 @@ fun SmartPlayRootScreen(
                         vm = viewModel,
                         onShareExport = shareExportAction,
                         onSaveExport = saveExportAction,
-                        onOpenCarPicker = { showCarPicker = true }
+                        onOpenCarPicker = { showCarPicker = true },
+                        onUploadCarPhoto = { pickCarPhotoLauncher.launch("image/*") },
+                        onOpenTutorial = { showTutorial = true }
                     )
                 }
             }
+        }
+
+        if (showTutorial) {
+            SetupTutorialDialog(
+                onFinish = {
+                    viewModel.markTutorialCompleted()
+                    showTutorial = false
+                    dismissedTutorialOnce = true
+                },
+                onSkip = {
+                    viewModel.markTutorialCompleted()
+                    showTutorial = false
+                    dismissedTutorialOnce = true
+                }
+            )
         }
 
         if (showCarPicker) {
@@ -327,10 +404,12 @@ fun SmartPlayRootScreen(
                     "Car not detected yet — choose your Maruti SmartPlay Pro / Pro+ model"
                 },
                 onSelect = { model ->
+                    viewModel.setCustomCarPhotoPath("")
                     viewModel.selectMarutiModel(model.id)
                     showCarPicker = false
                     dismissedPickerOnce = true
                 },
+                onUploadPhoto = { pickCarPhotoLauncher.launch("image/*") },
                 onDismiss = {
                     showCarPicker = false
                     dismissedPickerOnce = true
@@ -348,7 +427,8 @@ private fun TopStatusBar(
     onRequestPermissions: () -> Unit,
     onStartStop: () -> Unit,
     onSyncNow: () -> Unit,
-    onQuickExport: () -> Unit
+    onQuickExport: () -> Unit,
+    onOpenTutorial: () -> Unit
 ) {
     val statusColor by animateColorAsState(
         targetValue = when (connection.state) {
@@ -454,6 +534,8 @@ private fun TopStatusBar(
                 }
                 Spacer(Modifier.width(6.dp))
             }
+            HeaderCircleButton(Icons.AutoMirrored.Rounded.HelpOutline, "Setup Guide", TextMuted, onOpenTutorial)
+            Spacer(Modifier.width(6.dp))
             HeaderCircleButton(Icons.Rounded.Share, "Export Data", CyanAccent, onQuickExport)
             Spacer(Modifier.width(6.dp))
             HeaderCircleButton(
@@ -497,6 +579,60 @@ private fun CockpitTab(
     vm: SmartPlayViewModel
 ) {
     val volumeEditable = !profile.viewOnlyMode && profile.allowVolumeControl
+    val context = LocalContext.current
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val onShareCsv: () -> Unit = {
+        runCatching {
+            context.startActivity(vm.buildHistoryCsvShareIntent())
+        }
+    }
+
+    if (isLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                HeroCarCard(snapshot, profile, carSelection, onOpenCarPicker)
+                ClusterGaugesCard(snapshot)
+                EnergyFlowCard(snapshot)
+                Spacer(Modifier.height(10.dp))
+            }
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                TopDownTpmsCard(snapshot, profile, carSelection)
+                TripHistoryChartsCard(snapshot, onShareCsv)
+                GlassCard {
+                    SectionTitle("Drive Mode Alerts", if (snapshot.alerts.isEmpty()) "All clear" else "${snapshot.alerts.size} active")
+                    Spacer(Modifier.height(6.dp))
+                    if (snapshot.alerts.isEmpty()) {
+                        Text("No active warnings reported by head unit.", fontSize = 12.sp, color = TextMuted)
+                    } else {
+                        snapshot.alerts.take(5).forEach { alert ->
+                            Text(
+                                "• ${alert.type}${if (alert.detail.isNotBlank()) " — ${alert.detail}" else ""}",
+                                fontSize = 12.sp,
+                                color = SportAmber
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+        return
+    }
 
     Column(
         modifier = Modifier
@@ -506,13 +642,19 @@ private fun CockpitTab(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 1. 3D Car Hero Garage Card (tap to pick Maruti model)
-        HeroCarCard(snapshot, carSelection, onOpenCarPicker)
+        HeroCarCard(snapshot, profile, carSelection, onOpenCarPicker)
 
         // 2. Radial Cluster Gauges (Fuel Efficiency & Eco Score + Secondary Trip Stats)
         ClusterGaugesCard(snapshot)
 
         // 3. Interactive Top-Down 3D TPMS Chassis Overlay matching selected body style
-        TopDownTpmsCard(snapshot, carSelection)
+        TopDownTpmsCard(snapshot, profile, carSelection)
+
+        // 3b. Hybrid / EV Energy Flow Visualizer
+        EnergyFlowCard(snapshot)
+
+        // 3c. Trip & Refuel History Charts + CSV Export
+        TripHistoryChartsCard(snapshot, onShareCsv)
 
         // 4. Audio Status / Optional Quick Volume Card
         GlassCard {
@@ -659,9 +801,24 @@ private fun CockpitTab(
 @Composable
 private fun HeroCarCard(
     snapshot: CarSnapshot,
+    profile: SavedSyncProfile,
     selection: ResolvedMarutiSelection,
     onOpenCarPicker: () -> Unit
 ) {
+    val customBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = profile.customCarPhotoPath
+    ) {
+        value = if (profile.customCarPhotoPath.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                val f = File(profile.customCarPhotoPath)
+                if (f.exists()) runCatching { BitmapFactory.decodeFile(f.absolutePath)?.asImageBitmap() }.getOrNull()
+                else null
+            }
+        } else {
+            null
+        }
+    }
     val vehicleTitle = selection.displayTitle
     val hwSubtitle = buildList {
         selection.model?.let { add("${it.channel.label} • ${it.bodyLabel}") }
@@ -689,12 +846,22 @@ private fun HeroCarCard(
                     .fillMaxWidth()
                     .aspectRatio(16f / 9.2f)
             ) {
-                Image(
-                    painter = painterResource(selection.heroRes),
-                    contentDescription = "$vehicleTitle 3D Avatar",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
+                val loadedCustomBitmap = customBitmap
+                if (loadedCustomBitmap != null) {
+                    Image(
+                        bitmap = loadedCustomBitmap,
+                        contentDescription = "$vehicleTitle Custom Photo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(selection.heroRes),
+                        contentDescription = "$vehicleTitle 3D Avatar",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
                 // Soft top/bottom vignette blending car seamlessly into card chrome
                 Box(
                     modifier = Modifier
@@ -897,10 +1064,24 @@ private fun ArcGauge(
 }
 
 @Composable
-private fun TopDownTpmsCard(snapshot: CarSnapshot, selection: ResolvedMarutiSelection) {
+private fun TopDownTpmsCard(
+    snapshot: CarSnapshot,
+    profile: SavedSyncProfile,
+    selection: ResolvedMarutiSelection
+) {
     val tpms = snapshot.telemetry.tpms
+    val hasAnyTpms = remember(tpms) {
+        listOf(tpms.frontLeft, tpms.frontRight, tpms.rearLeft, tpms.rearRight)
+            .any { TelemetryJsonParser.hasValidTpmsPressure(it) }
+    }
+    val showNoTpms = profile.tpmsDisplayMode == "hide" ||
+        (profile.tpmsDisplayMode == "auto" && !hasAnyTpms)
+
     GlassCard {
-        SectionTitle("Tire Pressure (TPMS)", "${selection.bodyLabel} • ${tpms.unit.uppercase()}")
+        SectionTitle(
+            title = "Tire Pressure (TPMS)",
+            subtitle = if (showNoTpms) "No TPMS" else "${selection.bodyLabel} • ${tpms.unit.uppercase()}"
+        )
         Spacer(Modifier.height(10.dp))
         Box(
             modifier = Modifier
@@ -917,43 +1098,73 @@ private fun TopDownTpmsCard(snapshot: CarSnapshot, selection: ResolvedMarutiSele
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(vertical = 8.dp)
+                    .alpha(if (showNoTpms) 0.55f else 1f)
             )
-            // Front Left
-            WheelBadge(
-                label = "FL",
-                pressure = tpms.frontLeft,
-                unit = tpms.unit,
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(start = 12.dp, top = 40.dp)
-            )
-            // Front Right
-            WheelBadge(
-                label = "FR",
-                pressure = tpms.frontRight,
-                unit = tpms.unit,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(end = 12.dp, top = 40.dp)
-            )
-            // Rear Left
-            WheelBadge(
-                label = "RL",
-                pressure = tpms.rearLeft,
-                unit = tpms.unit,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(start = 12.dp, bottom = 40.dp)
-            )
-            // Rear Right
-            WheelBadge(
-                label = "RR",
-                pressure = tpms.rearRight,
-                unit = tpms.unit,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 12.dp, bottom = 40.dp)
-            )
+            if (showNoTpms) {
+                Surface(
+                    modifier = Modifier.align(Alignment.Center),
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(0xE60B1221),
+                    border = BorderStroke(1.dp, CockpitBorderGlow)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "No TPMS",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextPrimary
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            if (profile.tpmsDisplayMode == "hide") "Hidden in Settings"
+                            else "Not equipped on this variant",
+                            fontSize = 11.sp,
+                            color = TextMuted
+                        )
+                    }
+                }
+            } else {
+                // Front Left
+                WheelBadge(
+                    label = "FL",
+                    pressure = tpms.frontLeft,
+                    unit = tpms.unit,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 12.dp, top = 40.dp)
+                )
+                // Front Right
+                WheelBadge(
+                    label = "FR",
+                    pressure = tpms.frontRight,
+                    unit = tpms.unit,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 12.dp, top = 40.dp)
+                )
+                // Rear Left
+                WheelBadge(
+                    label = "RL",
+                    pressure = tpms.rearLeft,
+                    unit = tpms.unit,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 12.dp, bottom = 40.dp)
+                )
+                // Rear Right
+                WheelBadge(
+                    label = "RR",
+                    pressure = tpms.rearRight,
+                    unit = tpms.unit,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 12.dp, bottom = 40.dp)
+                )
+            }
+            DoorSeatbeltChassisOverlays(snapshot)
         }
     }
 }
@@ -1138,6 +1349,8 @@ private fun MediaTunerTab(
             }
         }
 
+        TunerStationsAndUsbCard(snapshot, canControl, vm)
+
         Spacer(Modifier.height(14.dp))
     }
 }
@@ -1225,8 +1438,18 @@ private fun CabinAudioTab(
                     OutlinedButton(onClick = { vm.sendClimateAction("changeFanSpeedMinus") }, modifier = Modifier.weight(1f)) { Text("Fan -", fontSize = 11.sp) }
                     OutlinedButton(onClick = { vm.sendClimateAction("changeFanSpeedPlus") }, modifier = Modifier.weight(1f)) { Text("Fan +", fontSize = 11.sp) }
                 }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.sendClimateAction("requestAC") }, modifier = Modifier.weight(1f)) { Text("A/C", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { vm.sendClimateAction("requestAutoAC") }, modifier = Modifier.weight(1f)) { Text("AUTO", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { vm.sendClimateAction("requestAcOFF") }, modifier = Modifier.weight(1f)) { Text("OFF", fontSize = 11.sp) }
+                    OutlinedButton(onClick = { vm.sendClimateAction("changeClimateControlMode") }, modifier = Modifier.weight(1f)) { Text("Mode", fontSize = 11.sp) }
+                }
             }
         }
+
+        // Pro DSP, 2D Balance/Fader Pad & 13-Band Custom EQ
+        ProDspEqCard(snapshot, audioEditable, vm)
 
         // Ambient Light Card
         GlassCard {
@@ -1291,7 +1514,9 @@ private fun SettingsAndLogsTab(
     vm: SmartPlayViewModel,
     onShareExport: () -> Unit,
     onSaveExport: () -> Unit,
-    onOpenCarPicker: () -> Unit
+    onOpenCarPicker: () -> Unit,
+    onUploadCarPhoto: () -> Unit,
+    onOpenTutorial: () -> Unit
 ) {
     var customMethod by remember { mutableStateOf("vehicleinfo.requestTPMSInformation") }
     var customParams by remember { mutableStateOf("") }
@@ -1363,18 +1588,58 @@ private fun SettingsAndLogsTab(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = onOpenCarPicker,
-                        modifier = Modifier.weight(1.3f),
+                        modifier = Modifier.weight(1.2f),
                         colors = ButtonDefaults.buttonColors(containerColor = CyanAccent)
                     ) {
-                        Text("Choose Maruti Model", color = CockpitBg, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                        Text("Choose Model", color = CockpitBg, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = onUploadCarPhoto,
+                        modifier = Modifier.weight(1.0f),
+                        border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.55f))
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, null, Modifier.size(14.dp), tint = CyanAccent)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Photo", fontSize = 11.sp, color = CyanAccent)
                     }
                     OutlinedButton(
                         onClick = { vm.resetToAutoDetectCar() },
-                        modifier = Modifier.weight(0.9f),
+                        modifier = Modifier.weight(0.8f),
                         border = BorderStroke(1.dp, CockpitBorder)
                     ) {
-                        Text("Auto-Detect", fontSize = 11.sp)
+                        Text("Auto", fontSize = 11.sp)
                     }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("TPMS Display", fontSize = 12.sp, color = TextMuted)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("auto" to "Auto", "hide" to "No TPMS", "show" to "Wheels").forEach { (key, label) ->
+                            FilterChip(
+                                selected = profile.tpmsDisplayMode == key,
+                                onClick = { vm.setTpmsDisplayMode(key) },
+                                label = { Text(label, fontSize = 10.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = CyanAccent.copy(alpha = 0.2f),
+                                    selectedLabelColor = CyanAccent
+                                )
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onOpenTutorial,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, CockpitBorder)
+                ) {
+                    Icon(Icons.AutoMirrored.Rounded.HelpOutline, null, Modifier.size(15.dp), tint = TextPrimary)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Open First-Time Setup & Sync Tutorial", fontSize = 12.sp, color = TextPrimary)
                 }
             }
         }
@@ -1468,6 +1733,16 @@ private fun SettingsAndLogsTab(
                     }
                 }
             }
+        }
+
+        // 4b. Speed Limit, Alert Toggles, HU Display Standby & Raw CAN Signal Monitor
+        item {
+            SpeedLimitAlertsAndCanCard(snapshot, profile, connection, vm)
+        }
+
+        // 4c. Android Auto & Home Widget Guide
+        item {
+            AndroidAutoAndWidgetInfoCard()
         }
 
         // 5. Wire Inspector
@@ -1642,7 +1917,7 @@ private fun StatusPill(text: String, accent: Color) {
 }
 
 @Composable
-private fun GlassCard(content: @Composable () -> Unit) {
+internal fun GlassCard(content: @Composable () -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -1656,7 +1931,7 @@ private fun GlassCard(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SectionTitle(title: String, subtitle: String, modifier: Modifier = Modifier) {
+internal fun SectionTitle(title: String, subtitle: String, modifier: Modifier = Modifier) {
     Row(
         modifier = modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1708,6 +1983,7 @@ private fun MarutiCarPickerDialog(
     selectedId: String,
     detectedSummary: String,
     onSelect: (MarutiCarModel) -> Unit,
+    onUploadPhoto: () -> Unit,
     onDismiss: () -> Unit
 ) {
     var channelFilter by remember { mutableStateOf("ALL") }
@@ -1767,18 +2043,35 @@ private fun MarutiCarPickerDialog(
 
                 Spacer(Modifier.height(10.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("ALL" to "All (9)", "NEXA" to "NEXA (5)", "ARENA" to "ARENA (4)").forEach { (key, label) ->
-                        FilterChip(
-                            selected = channelFilter == key,
-                            onClick = { channelFilter = key },
-                            label = { Text(label, fontSize = 11.sp) },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = CyanAccent.copy(alpha = 0.2f),
-                                selectedLabelColor = CyanAccent
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("ALL" to "All (9)", "NEXA" to "NEXA (5)", "ARENA" to "ARENA (4)").forEach { (key, label) ->
+                            FilterChip(
+                                selected = channelFilter == key,
+                                onClick = { channelFilter = key },
+                                label = { Text(label, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = CyanAccent.copy(alpha = 0.2f),
+                                    selectedLabelColor = CyanAccent
+                                )
                             )
-                        )
+                        }
                     }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = onUploadPhoto,
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, CyanAccent.copy(alpha = 0.5f))
+                ) {
+                    Icon(Icons.Rounded.PhotoLibrary, null, Modifier.size(15.dp), tint = CyanAccent)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Use Your Own Car Photo from Gallery", fontSize = 12.sp, color = CyanAccent)
                 }
 
                 Spacer(Modifier.height(10.dp))
@@ -1786,7 +2079,7 @@ private fun MarutiCarPickerDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(420.dp),
+                        .height(380.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(visibleModels, key = { it.id }) { car ->
@@ -1837,6 +2130,8 @@ private fun MarutiCarPickerDialog(
                                         )
                                         if (isSuggested) {
                                             StatusPill("MATCH", SportAmber)
+                                        } else if (car.exactRender) {
+                                            StatusPill("3D MODEL", EmeraldOk)
                                         }
                                     }
                                     Text(
@@ -1860,6 +2155,212 @@ private fun MarutiCarPickerDialog(
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private data class TutorialStep(
+    val title: String,
+    val subtitle: String,
+    val bullets: List<String>,
+    val icon: ImageVector,
+    val accent: Color
+)
+
+@Composable
+private fun SetupTutorialDialog(
+    onFinish: () -> Unit,
+    onSkip: () -> Unit
+) {
+    val steps = remember {
+        listOf(
+            TutorialStep(
+                title = "1. Allow Permissions",
+                subtitle = "Keep background car sync reliable",
+                bullets = listOf(
+                    "Grant Nearby devices (BLUETOOTH_CONNECT) when prompted.",
+                    "Allow Notifications so Android keeps the SmartPlay service alive in LISTENING mode.",
+                    "Keep Bluetooth turned ON before entering your car."
+                ),
+                icon = Icons.Rounded.Bluetooth,
+                accent = CyanAccent
+            ),
+            TutorialStep(
+                title = "2. Stop the Stock Maruti App",
+                subtitle = "Avoid Bluetooth SPP conflicts",
+                bullets = listOf(
+                    "Both apps listen on the exact same car UUID (5bbd4330-...).",
+                    "Open Android Settings → Apps → SmartPlay Pro and tap Force stop.",
+                    "If both apps run together, the car may connect to the stock app instead."
+                ),
+                icon = Icons.Rounded.WarningAmber,
+                accent = SportAmber
+            ),
+            TutorialStep(
+                title = "3. Connect & Wait for Sync",
+                subtitle = "Head unit connects to your phone",
+                bullets = listOf(
+                    "Ensure your phone is Bluetooth-paired with Maruti Suzuki.",
+                    "Switch the car Ignition / ACC ON so the infotainment screen and MID wake up.",
+                    "Watch the top status switch from LISTENING → CONNECTED."
+                ),
+                icon = Icons.Rounded.BluetoothConnected,
+                accent = EmeraldOk
+            ),
+            TutorialStep(
+                title = "4. View-Only Safety Mode",
+                subtitle = "Monitor telemetry without accidental edits",
+                bullets = listOf(
+                    "View-Only Mode is ON by default — AC, Volume, and Ambient controls stay locked.",
+                    "Telemetry (Range, Mileage, Eco Score, TPMS, Alerts) pulls automatically on connect.",
+                    "To control audio or AC from your phone, unlock them anytime in Settings."
+                ),
+                icon = Icons.Rounded.Visibility,
+                accent = CyanAccent
+            ),
+            TutorialStep(
+                title = "5. Car Avatar & Log Export",
+                subtitle = "Personalize your car & debug effortlessly",
+                bullets = listOf(
+                    "The app auto-detects supported Maruti cars — or tap the Hero card to pick yours or upload a photo.",
+                    "Every TX/RX frame is saved locally across disconnects.",
+                    "Tap the Share icon in the top bar anytime to export JSON data & wire logs."
+                ),
+                icon = Icons.Rounded.DirectionsCar,
+                accent = VioletGlow
+            )
+        )
+    }
+
+    var currentIdx by remember { mutableIntStateOf(0) }
+    val step = steps[currentIdx]
+    val isLast = currentIdx == steps.lastIndex
+
+    Dialog(
+        onDismissRequest = onSkip,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 28.dp),
+            shape = RoundedCornerShape(28.dp),
+            color = Color(0xFF0A101E),
+            border = BorderStroke(1.dp, step.accent.copy(alpha = 0.45f))
+        ) {
+            Column(modifier = Modifier.padding(22.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StatusPill("SETUP GUIDE • ${currentIdx + 1}/${steps.size}", step.accent)
+                    Text(
+                        "Skip",
+                        fontSize = 12.sp,
+                        color = TextMuted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSkip() }
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                Spacer(Modifier.height(18.dp))
+
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(step.accent.copy(alpha = 0.14f))
+                        .border(1.dp, step.accent.copy(alpha = 0.4f), RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(step.icon, contentDescription = null, tint = step.accent, modifier = Modifier.size(28.dp))
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                Text(step.title, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+                Spacer(Modifier.height(2.dp))
+                Text(step.subtitle, fontSize = 13.sp, color = step.accent)
+
+                Spacer(Modifier.height(14.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = CockpitSurface,
+                    border = BorderStroke(0.8.dp, CockpitBorder),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        step.bullets.forEach { bullet ->
+                            Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .padding(top = 6.dp)
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(step.accent)
+                                )
+                                Text(bullet, fontSize = 13.sp, color = TextPrimary, lineHeight = 18.sp)
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(18.dp))
+
+                // Step progress indicators
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    steps.indices.forEach { idx ->
+                        val active = idx == currentIdx
+                        Box(
+                            modifier = Modifier
+                                .padding(horizontal = 3.dp)
+                                .height(6.dp)
+                                .width(if (active) 22.dp else 6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(if (active) step.accent else CockpitBorder)
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(18.dp))
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (currentIdx > 0) {
+                        OutlinedButton(
+                            onClick = { currentIdx-- },
+                            modifier = Modifier.weight(0.9f),
+                            border = BorderStroke(1.dp, CockpitBorder)
+                        ) {
+                            Text("Back", color = TextPrimary, fontSize = 13.sp)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            if (isLast) onFinish() else currentIdx++
+                        },
+                        modifier = Modifier.weight(1.3f),
+                        colors = ButtonDefaults.buttonColors(containerColor = step.accent)
+                    ) {
+                        Text(
+                            if (isLast) "Start Using App" else "Next Step",
+                            color = CockpitBg,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
                     }
                 }
             }

@@ -60,15 +60,24 @@ object TelemetryJsonParser {
             "common.onDeviceStatus" -> {
                 val powerObj = p["power"] as? JsonObject
                 val displayObj = p["display"] as? JsonObject
+                val displayStatus = displayObj?.flexBool("status")
                 val statusText = when {
                     powerObj != null || displayObj != null -> {
                         val pwr = if (powerObj?.flexBool("status") == true) "Power ON" else "Standby"
-                        val disp = if (displayObj?.flexBool("status") == true) "Display ON" else "Display OFF"
+                        val disp = if (displayStatus == true) "Display ON" else "Display OFF"
                         "$pwr • $disp"
                     }
                     else -> p.flexStr("status", "state") ?: "Ready"
                 }
-                snap.copy(lastSyncedAtMs = nowMs, deviceStatus = statusText)
+                snap.copy(
+                    lastSyncedAtMs = nowMs,
+                    deviceStatus = statusText,
+                    vehicleSettings = if (displayStatus != null) {
+                        snap.vehicleSettings.copy(displayOn = displayStatus)
+                    } else {
+                        snap.vehicleSettings
+                    }
+                )
             }
             "vehicleinfo.onDeviceInfo" -> {
                 val carType = p.flexStr("cartype") ?: snap.deviceInfo.carType
@@ -121,6 +130,22 @@ object TelemetryJsonParser {
                 lastSyncedAtMs = nowMs,
                 media = snap.media.copy(shuffleMode = p.flexStr("mode") ?: snap.media.shuffleMode)
             )
+            "media.onListPath" -> {
+                val path = p.flexStr("path", "directory", "folder") ?: snap.media.browsePath
+                val items = (p["list"] as? JsonArray ?: p["items"] as? JsonArray)?.mapNotNull { el ->
+                    when (el) {
+                        is JsonObject -> el.flexStr("name", "title", "file", "path")
+                        else -> el.asText()
+                    }
+                }.orEmpty()
+                snap.copy(
+                    lastSyncedAtMs = nowMs,
+                    media = snap.media.copy(
+                        browsePath = path,
+                        browseItems = if (items.isNotEmpty()) items else snap.media.browseItems
+                    )
+                )
+            }
             "tuner.onCurrentStationInfo" -> snap.copy(
                 lastSyncedAtMs = nowMs,
                 tuner = snap.tuner.copy(
@@ -139,6 +164,34 @@ object TelemetryJsonParser {
                 lastSyncedAtMs = nowMs,
                 tuner = snap.tuner.copy(preset = p.flexInt("preset", "slot") ?: snap.tuner.preset)
             )
+            "tuner.onStationList" -> {
+                val stations = (p["list"] as? JsonArray ?: p["stations"] as? JsonArray)?.mapNotNull { el ->
+                    when (el) {
+                        is JsonObject -> {
+                            val freq = el.flexStr("frequency")
+                            val name = el.flexStr("text", "service", "name")
+                            listOfNotNull(freq, name).joinToString(" • ").ifBlank { null }
+                        }
+                        else -> el.asText()
+                    }
+                }.orEmpty()
+                snap.copy(
+                    lastSyncedAtMs = nowMs,
+                    tuner = snap.tuner.copy(stationList = stations.ifEmpty { snap.tuner.stationList })
+                )
+            }
+            "tuner.onStartAutoStore" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                tuner = snap.tuner.copy(isAutoStoring = true)
+            )
+            "tuner.onAutoStoreEnded" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                tuner = snap.tuner.copy(isAutoStoring = false)
+            )
+            "tuner.onAutoStoreStatus" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                tuner = snap.tuner.copy(isAutoStoring = p.flexBool("status", "active") ?: snap.tuner.isAutoStoring)
+            )
             "vehicleinfo.onTPMSInformation" -> snap.copy(
                 lastSyncedAtMs = nowMs,
                 telemetry = snap.telemetry.copy(
@@ -146,13 +199,26 @@ object TelemetryJsonParser {
                         unit = p.flexStr("unit") ?: snap.telemetry.tpms.unit,
                         carType = p.flexStr("cartype") ?: snap.telemetry.tpms.carType,
                         carColor = p.flexStr("carcolor") ?: snap.telemetry.tpms.carColor,
-                        frontLeft = p.flexStr("frontleftwheel") ?: snap.telemetry.tpms.frontLeft,
-                        frontRight = p.flexStr("frontrightwheel") ?: snap.telemetry.tpms.frontRight,
-                        rearLeft = p.flexStr("rearleftwheel") ?: snap.telemetry.tpms.rearLeft,
-                        rearRight = p.flexStr("rearrightwheel") ?: snap.telemetry.tpms.rearRight
+                        frontLeft = sanitizeTpmsWheel(p.flexStr("frontleftwheel")) ?: snap.telemetry.tpms.frontLeft,
+                        frontRight = sanitizeTpmsWheel(p.flexStr("frontrightwheel")) ?: snap.telemetry.tpms.frontRight,
+                        rearLeft = sanitizeTpmsWheel(p.flexStr("rearleftwheel")) ?: snap.telemetry.tpms.rearLeft,
+                        rearRight = sanitizeTpmsWheel(p.flexStr("rearrightwheel")) ?: snap.telemetry.tpms.rearRight
                     )
                 )
             )
+            "vehicleinfo.onDashboardList" -> {
+                val arr = p["list"] as? JsonArray ?: p["displayorder"] as? JsonArray
+                val widgets = arr?.mapNotNull { el ->
+                    when (el) {
+                        is JsonObject -> el.flexStr("type", "name", "id")
+                        else -> el.asText()
+                    }
+                }?.distinct().orEmpty()
+                snap.copy(
+                    lastSyncedAtMs = nowMs,
+                    deviceInfo = snap.deviceInfo.copy(supportedWidgets = widgets)
+                )
+            }
             "vehicleinfo.onACPAGEInformation" -> snap.copy(
                 lastSyncedAtMs = nowMs,
                 climate = snap.climate.copy(
@@ -285,8 +351,176 @@ object TelemetryJsonParser {
                     fader = p.flexInt("fader") ?: snap.audio.fader
                 )
             )
+            "audiosettings.onCustomEqualizer" -> {
+                val arr = p["list"] as? JsonArray ?: p["bands"] as? JsonArray ?: p["values"] as? JsonArray
+                val bands = if (arr != null && arr.isNotEmpty()) {
+                    val parsed = arr.map { el ->
+                        when (el) {
+                            is JsonObject -> el.flexInt("step", "value", "gain", "level") ?: 0
+                            is JsonPrimitive -> el.intOrNull ?: el.doubleOrNull?.toInt() ?: 0
+                            else -> 0
+                        }
+                    }
+                    List(13) { idx -> parsed.getOrElse(idx) { snap.proDsp.customEqBands.getOrElse(idx) { 0 } } }
+                } else {
+                    val updated = snap.proDsp.customEqBands.toMutableList()
+                    val bandKey = p.flexStr("band", "frequency")
+                    val step = p.flexInt("step", "value", "gain", "level")
+                    val idx = bandKey?.let { key ->
+                        EQ_BAND_LABELS.indexOfFirst { it.equals(key.replace("Hz", "", ignoreCase = true).trim(), ignoreCase = true) }
+                    } ?: -1
+                    if (idx in updated.indices && step != null) {
+                        updated[idx] = step.coerceIn(-10, 10)
+                    }
+                    updated
+                }
+                snap.copy(lastSyncedAtMs = nowMs, proDsp = snap.proDsp.copy(customEqBands = bands))
+            }
+            "audiosettings.onSurroundSense" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(surroundSense = p.flexBool("status", "enabled", "value") ?: snap.proDsp.surroundSense)
+            )
+            "audiosettings.onBassExciterSetting" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(bassExciter = p.flexBool("status", "enabled", "value") ?: snap.proDsp.bassExciter)
+            )
+            "audiosettings.onAGCAutomaticSoundLevelSetting" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(agc = p.flexBool("status", "enabled", "value") ?: snap.proDsp.agc)
+            )
+            "audiosettings.onSoundRestorerSetting" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(soundRestorer = p.flexBool("status", "enabled", "value") ?: snap.proDsp.soundRestorer)
+            )
+            "audiosettings.onAmbienceSetting" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(ambience = p.flexBool("status", "enabled", "value") ?: snap.proDsp.ambience)
+            )
+            "audiosettings.onVolumeSmootherSetting" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(volumeSmoother = p.flexBool("status", "enabled", "value") ?: snap.proDsp.volumeSmoother)
+            )
+            "audiosettings.onFocusSetting" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                proDsp = snap.proDsp.copy(focusMode = p.flexStr("focus", "mode", "option", "value") ?: snap.proDsp.focusMode)
+            )
+            "vehicleinfo.onEnergyFlow" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                energyFlow = snap.energyFlow.copy(
+                    available = true,
+                    engineToWheels = p.flexBool("enginetowheels", "enginetotire", "engine2tire") ?: snap.energyFlow.engineToWheels,
+                    engineToBattery = p.flexBool("enginetobattery", "engine2battery") ?: snap.energyFlow.engineToBattery,
+                    batteryToMotor = p.flexBool("batterytomotor", "battery2motor") ?: snap.energyFlow.batteryToMotor,
+                    motorToWheels = p.flexBool("motortowheels", "motortotire", "motor2tire") ?: snap.energyFlow.motorToWheels,
+                    regenToBattery = p.flexBool("regentobattery", "tiretobattery", "regen") ?: snap.energyFlow.regenToBattery,
+                    batteryLevel = p.flexInt("batterylevel", "soc", "battery") ?: snap.energyFlow.batteryLevel,
+                    hybridMode = p.flexStr("mode", "status", "state") ?: snap.energyFlow.hybridMode
+                )
+            )
+            "vehicleinfo.onEnergyEfficiencyHistoryPerTrip" -> {
+                val entries = parseHistoryEntries(p, snap.telemetry.efficiencyUnit, "Trip", nowMs)
+                if (entries.isEmpty()) snap
+                else snap.copy(lastSyncedAtMs = nowMs, history = snap.history.copy(efficiencyPerTrip = entries))
+            }
+            "vehicleinfo.onEnergyEfficiencyHistoryPerRefuel" -> {
+                val entries = parseHistoryEntries(p, snap.telemetry.efficiencyUnit, "Fill", nowMs)
+                if (entries.isEmpty()) snap
+                else snap.copy(lastSyncedAtMs = nowMs, history = snap.history.copy(efficiencyPerRefuel = entries))
+            }
+            "vehicleinfo.onECOScoreHistoryPerTrip" -> {
+                val entries = parseHistoryEntries(p, "pts", "Trip", nowMs)
+                if (entries.isEmpty()) snap
+                else snap.copy(lastSyncedAtMs = nowMs, history = snap.history.copy(ecoScorePerTrip = entries))
+            }
+            "vehicleinfo.onECOScoreHistoryPerRefuel" -> {
+                val entries = parseHistoryEntries(p, "pts", "Fill", nowMs)
+                if (entries.isEmpty()) snap
+                else snap.copy(lastSyncedAtMs = nowMs, history = snap.history.copy(ecoScorePerRefuel = entries))
+            }
+            "vehicleinfo.onAverageSpeedHistory" -> {
+                val entries = parseHistoryEntries(p, "km/h", "T", nowMs)
+                if (entries.isEmpty()) snap
+                else snap.copy(lastSyncedAtMs = nowMs, history = snap.history.copy(avgSpeedHistory = entries))
+            }
+            "vehicleinfo.onSpeedLimitAlertStatus" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                vehicleSettings = snap.vehicleSettings.copy(
+                    speedLimitEnabled = p.flexBool("status", "enabled") ?: snap.vehicleSettings.speedLimitEnabled,
+                    speedLimitValue = p.flexInt("value", "speed") ?: snap.vehicleSettings.speedLimitValue,
+                    speedLimitType = p.flexStr("type", "mode") ?: snap.vehicleSettings.speedLimitType
+                )
+            )
+            "vehicleinfo.onSpeedLimitAlertValue" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                vehicleSettings = snap.vehicleSettings.copy(
+                    speedLimitValue = p.flexInt("value", "speed") ?: snap.vehicleSettings.speedLimitValue
+                )
+            )
+            "vehicleinfo.onSpeedLimitAlertType" -> snap.copy(
+                lastSyncedAtMs = nowMs,
+                vehicleSettings = snap.vehicleSettings.copy(
+                    speedLimitType = p.flexStr("type", "mode") ?: snap.vehicleSettings.speedLimitType
+                )
+            )
+            "vehicleinfo.onAlertSetting" -> {
+                val key = p.flexStr("type", "alert", "name").orEmpty().lowercase()
+                val enabled = p.flexBool("status", "enabled", "option", "value")
+                val vs = snap.vehicleSettings
+                val updated = if (enabled == null) vs else when {
+                    key.contains("fuel") -> vs.copy(lowFuelAlert = enabled)
+                    key.contains("cng") -> vs.copy(lowCngAlert = enabled)
+                    key.contains("door") -> vs.copy(doorAjarAlert = enabled)
+                    key.contains("tpms") -> vs.copy(tpmsAlert = enabled)
+                    key.contains("freeze") -> vs.copy(freezeRoadAlert = enabled)
+                    key.contains("voice") -> vs.copy(alertVoicePrompts = enabled)
+                    else -> vs
+                }
+                snap.copy(lastSyncedAtMs = nowMs, vehicleSettings = updated)
+            }
+            "vehicleinfo.onCANData" -> {
+                val canId = p.flexStr("canid", "id") ?: "0x000"
+                val data = p.flexStr("data", "value") ?: p.toString().take(80)
+                val sample = CanSignalSample(
+                    canId = canId,
+                    startByte = p.flexInt("startbyte") ?: 0,
+                    startBit = p.flexInt("startbit") ?: 0,
+                    data = data,
+                    timestampMs = nowMs
+                )
+                val updated = (listOf(sample) + snap.canSamples).take(30)
+                snap.copy(lastSyncedAtMs = nowMs, canSamples = updated)
+            }
             else -> snap
         }
+    }
+
+    private fun parseHistoryEntries(
+        p: JsonObject,
+        defaultUnit: String,
+        labelPrefix: String,
+        nowMs: Long
+    ): List<HistoryEntry> {
+        val unit = p.flexStr("unit") ?: defaultUnit
+        val arr = p["list"] as? JsonArray ?: p["history"] as? JsonArray ?: p["data"] as? JsonArray ?: return emptyList()
+        return arr.mapIndexedNotNull { idx, el ->
+            val numeric: Double? = when (el) {
+                is JsonObject -> {
+                    val norm = formatNormalizedValue(el)?.toDoubleOrNull()
+                    norm ?: el.flexStr("value", "level", "efficiency", "score", "speed", "val", "data")?.toDoubleOrNull()
+                }
+                is JsonPrimitive -> el.doubleOrNull
+                else -> null
+            }
+            if (numeric == null || numeric.isNaN() || numeric < 0.0) return@mapIndexedNotNull null
+            if (isInvalidSentinel(numeric.toLong())) return@mapIndexedNotNull null
+            val label = (el as? JsonObject)?.flexStr("label", "date", "name", "trip") ?: "$labelPrefix ${idx + 1}"
+            HistoryEntry(
+                label = label,
+                value = numeric,
+                unit = unit,
+                timestampMs = nowMs
+            )
+        }.take(20)
     }
 
     internal fun formatNormalizedValue(obj: JsonObject): String? {
@@ -299,13 +533,30 @@ object TelemetryJsonParser {
 
         val asLong = prim.longOrNull
         if (asLong != null) {
+            if (isInvalidSentinel(asLong)) return null
             return BigDecimal.valueOf(asLong, dec).toPlainString()
         }
         val asText = prim.content.trim()
-        if (asText.isEmpty() || asText.equals("null", ignoreCase = true)) return null
+        if (asText.isEmpty() || asText.equals("null", ignoreCase = true) || asText.equals("NaN", ignoreCase = true)) {
+            return null
+        }
         return runCatching {
             BigDecimal(asText).movePointLeft(dec).toPlainString()
         }.getOrElse { asText }
+    }
+
+    fun hasValidTpmsPressure(raw: String): Boolean {
+        val num = raw.trim().toDoubleOrNull() ?: return false
+        return num > 0.0 && num < 1000.0 && !isInvalidSentinel(num.toLong())
+    }
+
+    private fun sanitizeTpmsWheel(raw: String?): String? {
+        if (raw == null) return null
+        return if (hasValidTpmsPressure(raw)) raw else "--"
+    }
+
+    private fun isInvalidSentinel(v: Long): Boolean {
+        return v == 65535L || v == 65534L || v == 32767L || v == -32768L || v == -1L
     }
 
     internal fun formatDuration(obj: JsonObject): String? {

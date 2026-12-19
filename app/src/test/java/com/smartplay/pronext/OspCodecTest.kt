@@ -2,9 +2,12 @@ package com.smartplay.pronext
 
 import com.smartplay.pronext.data.CarSnapshot
 import com.smartplay.pronext.data.DeviceInfoState
+import com.smartplay.pronext.data.DiagnosticExporter
 import com.smartplay.pronext.data.MarutiCatalog
 import com.smartplay.pronext.data.SavedSyncProfile
 import com.smartplay.pronext.data.TelemetryJsonParser
+import com.smartplay.pronext.data.activeDoorLocations
+import com.smartplay.pronext.data.hasSeatbeltAlert
 import com.smartplay.pronext.protocol.JsonRpcEngine
 import com.smartplay.pronext.protocol.OspCodec
 import com.smartplay.pronext.protocol.OspDeframer
@@ -170,5 +173,99 @@ class OspCodecTest {
         val manual = MarutiCatalog.resolve(ytaSnap, SavedSyncProfile(selectedMarutiModelId = "fronx", hasConfirmedCarAvatar = true))
         assertEquals("fronx", manual.model?.id)
         assertTrue(!manual.needsUserSelection)
+        assertTrue(manual.model?.exactRender == true)
+        assertTrue(MarutiCatalog.findById("baleno")?.exactRender == true)
+        assertTrue(MarutiCatalog.findById("grand_vitara")?.exactRender == true)
+        assertTrue(!SavedSyncProfile().hasCompletedTutorial)
+        assertEquals("auto", SavedSyncProfile().tpmsDisplayMode)
+    }
+
+    @Test
+    fun telemetryParserRejectsInvalidTpmsSentinelsAndParsesDashboardList() {
+        val bogusTpms = Json.parseToJsonElement(
+            """{
+                "unit":"kpa",
+                "frontleftwheel":{"value":{"normalizedvalue":65535,"decimalplaces":0},"low":false},
+                "frontrightwheel":{"value":{"normalizedvalue":0,"decimalplaces":0},"low":false},
+                "rearleftwheel":{"value":{"normalizedvalue":-1,"decimalplaces":0},"low":false},
+                "rearrightwheel":{"value":{"normalizedvalue":230,"decimalplaces":0},"low":false}
+            }"""
+        ).jsonObject
+        val dashObj = Json.parseToJsonElement(
+            """{"list":[{"type":"energyefficiency"},{"type":"ecoscore"}]}"""
+        ).jsonObject
+
+        var snap = CarSnapshot()
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onTPMSInformation", bogusTpms, 300L)
+        snap = TelemetryJsonParser.applyIncomingRpc(snap, "vehicleinfo.onDashboardList", dashObj, 301L)
+
+        assertEquals("--", snap.telemetry.tpms.frontLeft)
+        assertEquals("--", snap.telemetry.tpms.frontRight)
+        assertEquals("--", snap.telemetry.tpms.rearLeft)
+        assertEquals("230", snap.telemetry.tpms.rearRight)
+        assertEquals(listOf("energyefficiency", "ecoscore"), snap.deviceInfo.supportedWidgets)
+    }
+
+    @Test
+    fun telemetryParserHandlesEnergyFlowHistoryDspSpeedLimitCanAndDoorAlerts() {
+        var snap = CarSnapshot()
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "vehicleinfo.onEnergyFlow",
+            Json.parseToJsonElement("""{"enginetowheels":true,"batterytomotor":true,"batterylevel":65,"mode":"EV Assist"}""").jsonObject,
+            400L
+        )
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "vehicleinfo.onEnergyEfficiencyHistoryPerTrip",
+            Json.parseToJsonElement("""{"unit":"km/L","list":[{"label":"T1","normalizedvalue":215,"decimalplaces":1},{"label":"T2","normalizedvalue":65535,"decimalplaces":0}]}""").jsonObject,
+            401L
+        )
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "audiosettings.onCustomEqualizer",
+            Json.parseToJsonElement("""{"band":"1k","step":4}""").jsonObject,
+            402L
+        )
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "audiosettings.onSurroundSense",
+            Json.parseToJsonElement("""{"status":true}""").jsonObject,
+            403L
+        )
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "vehicleinfo.onSpeedLimitAlertStatus",
+            Json.parseToJsonElement("""{"status":true,"value":85,"type":"Voice"}""").jsonObject,
+            404L
+        )
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "vehicleinfo.onCANData",
+            Json.parseToJsonElement("""{"canid":"0x3B1","startbyte":2,"startbit":4,"data":"A1B2"}""").jsonObject,
+            405L
+        )
+        snap = TelemetryJsonParser.applyIncomingRpc(
+            snap,
+            "vehicleinfo.onAlertList",
+            Json.parseToJsonElement("""{"list":[{"type":"doorajar","active":true,"detail":"Front Left Door"},{"type":"seatbelt","active":true,"detail":"Driver"}]}""").jsonObject,
+            406L
+        )
+
+        assertTrue(snap.energyFlow.available)
+        assertTrue(snap.energyFlow.engineToWheels)
+        assertEquals(65, snap.energyFlow.batteryLevel)
+        assertEquals(1, snap.history.efficiencyPerTrip.size)
+        assertEquals(21.5, snap.history.efficiencyPerTrip[0].value, 0.01)
+        assertEquals(4, snap.proDsp.customEqBands[6]) // 1k band
+        assertTrue(snap.proDsp.surroundSense)
+        assertTrue(snap.vehicleSettings.speedLimitEnabled)
+        assertEquals(85, snap.vehicleSettings.speedLimitValue)
+        assertEquals("0x3B1", snap.canSamples[0].canId)
+        assertTrue(snap.activeDoorLocations().contains("FL"))
+        assertTrue(snap.hasSeatbeltAlert())
+
+        val csv = DiagnosticExporter.buildHistoryCsv(snap)
+        assertTrue(csv.contains("Trip Efficiency,\"T1\",21.5,km/L"))
     }
 }

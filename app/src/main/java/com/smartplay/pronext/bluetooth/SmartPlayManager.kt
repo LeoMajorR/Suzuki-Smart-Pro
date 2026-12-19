@@ -14,6 +14,7 @@ import com.smartplay.pronext.data.WireLogStore
 import com.smartplay.pronext.protocol.JsonRpcEngine
 import com.smartplay.pronext.protocol.OspDeframer
 import com.smartplay.pronext.protocol.WireLogEntry
+import com.smartplay.pronext.widget.SmartPlayWidgetProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -60,7 +63,8 @@ class SmartPlayManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val deframer = OspDeframer()
     private val wireLogStore = WireLogStore(context)
-    private val txChannel = Channel<ByteArray>(capacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val txChannel = Channel<ByteArray>(capacity = 128, onBufferOverflow = BufferOverflow.SUSPEND)
+    private val syncMutex = Mutex()
 
     private val _connectionStatus = MutableStateFlow(ConnectionStatus())
     val connectionStatus: StateFlow<ConnectionStatus> = _connectionStatus.asStateFlow()
@@ -72,7 +76,8 @@ class SmartPlayManager(
         if (_connectionStatus.value.state != ConnectionState.CONNECTED) {
             false
         } else {
-            txChannel.trySend(frame).isSuccess
+            txChannel.send(frame)
+            true
         }
     }
 
@@ -102,6 +107,24 @@ class SmartPlayManager(
         _wireLogs.value = emptyList()
     }
 
+    fun onBluetoothTurnedOn() {
+        rpc.emitSystemLog("Bluetooth turned ON — starting listener")
+        startListening()
+    }
+
+    fun onBluetoothTurnedOff() {
+        serverJob?.cancel()
+        serverJob = null
+        closeSession()
+        serverSocket?.closeQuietly()
+        serverSocket = null
+        _connectionStatus.value = ConnectionStatus(
+            state = ConnectionState.ERROR,
+            message = "Enable Bluetooth to listen"
+        )
+        rpc.emitSystemLog("Bluetooth turned OFF — paused listener")
+    }
+
     @SuppressLint("MissingPermission")
     fun startListening() {
         if (serverJob?.isActive == true) return
@@ -116,8 +139,16 @@ class SmartPlayManager(
         }
 
         serverJob = scope.launch {
+            var backoffMs = 1_000L
             while (isActive) {
                 try {
+                    if (!adapter.isEnabled) {
+                        _connectionStatus.value = ConnectionStatus(
+                            state = ConnectionState.ERROR,
+                            message = "Enable Bluetooth to listen"
+                        )
+                        break
+                    }
                     serverSocket?.closeQuietly()
                     val server = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
                     serverSocket = server
@@ -131,6 +162,7 @@ class SmartPlayManager(
                     rpc.emitSystemLog("RFCOMM server listening", "UUID=$SERVICE_UUID")
 
                     val socket = server.accept() // blocks until HU connects
+                    backoffMs = 1_000L
                     handleAcceptedSocket(socket)
                 } catch (_: CancellationException) {
                     break
@@ -142,14 +174,15 @@ class SmartPlayManager(
                     rpc.emitSystemLog("Permission error", se.message.orEmpty())
                     break
                 } catch (e: IOException) {
-                    rpc.emitSystemLog("Accept loop interrupted", e.message ?: "IOException")
+                    rpc.emitSystemLog("Accept loop interrupted", "${e.message ?: "IOException"} (retry ${backoffMs / 1000}s)")
                     if (_connectionStatus.value.state != ConnectionState.CONNECTED) {
                         _connectionStatus.value = ConnectionStatus(
                             state = ConnectionState.LISTENING,
                             message = "Restarting RFCOMM listener..."
                         )
                     }
-                    delay(1200)
+                    delay(backoffMs)
+                    backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
                 }
             }
         }
@@ -197,6 +230,7 @@ class SmartPlayManager(
             remoteAddress = deviceAddress,
             message = "Connected to $deviceName"
         )
+        SmartPlayWidgetProvider.requestUpdate(context)
         rpc.emitSystemLog("Head Unit connected", "$deviceName ($deviceAddress)")
 
         val currentSession = SupervisorJob()
@@ -272,6 +306,7 @@ class SmartPlayManager(
                 state = ConnectionState.LISTENING,
                 message = "Disconnected — listening for reconnect"
             )
+            SmartPlayWidgetProvider.requestUpdate(context)
         }
     }
 
@@ -300,6 +335,10 @@ class SmartPlayManager(
             rpc.emitSystemLog("Sync skipped", "Not connected to car")
             return
         }
+        if (!syncMutex.tryLock()) {
+            rpc.emitSystemLog("Sync skipped", "Another sync is already in progress")
+            return
+        }
         _connectionStatus.value = _connectionStatus.value.copy(isSyncing = true)
         rpc.emitSystemLog("Syncing full car telemetry & state...")
         try {
@@ -325,13 +364,29 @@ class SmartPlayManager(
                 "tuner.requestPresetList",
                 "vehicleinfo.requestSpeedLimitAlertStatus",
                 "vehicleinfo.requestVehicleSettings",
+                "vehicleinfo.requestAlertSetting",
                 "vehicleinfo.requestEnergyEfficiencyHistoryAvailability",
+                "vehicleinfo.requestEnergyEfficiencyHistoryPerTrip",
+                "vehicleinfo.requestEnergyEfficiencyHistoryPerRefuel",
+                "vehicleinfo.requestECOScoreHistoryPerTrip",
+                "vehicleinfo.requestECOScoreHistoryPerRefuel",
+                "vehicleinfo.requestAverageSpeedHistory",
                 "audiosettings.requestAvailableEqualizerPresetList",
                 "audiosettings.requestCurrentEqualizerPreset",
+                "audiosettings.requestCustomEqualizer",
                 "audiosettings.requestBass",
                 "audiosettings.requestMid",
                 "audiosettings.requestTreble",
-                "audiosettings.requestBalanceFader"
+                "audiosettings.requestBalanceFader",
+                "audiosettings.requestSurroundSense",
+                "audiosettings.requestBassExciterSetting",
+                "audiosettings.requestAGCAutomaticSoundLevelSetting",
+                "audiosettings.requestSoundRestorerSetting",
+                "audiosettings.requestAmbienceSetting",
+                "audiosettings.requestVolumeSmootherSetting",
+                "audiosettings.requestFocusSetting",
+                "tuner.requestStationList",
+                "media.requestListPath"
             )
             for (method in queries) {
                 if (_connectionStatus.value.state != ConnectionState.CONNECTED) break
@@ -350,6 +405,8 @@ class SmartPlayManager(
                     "vehicleinfo.startUpdatingAverageSpeed",
                     "vehicleinfo.startUpdatingDrivingTime",
                     "vehicleinfo.startUpdatingOneDrivingMileage",
+                    "vehicleinfo.startUpdatingEnergyFlow",
+                    "vehicleinfo.startUpdatingAverageSpeedHistory",
                     "vehicleinfo.startUpdatingWirelessChargingInfo",
                     "media.startUpdatingPlaybackPosition"
                 )
@@ -364,6 +421,7 @@ class SmartPlayManager(
             rpc.emitSystemLog("Car sync dispatched", "${queries.size} queries sent")
         } finally {
             _connectionStatus.value = _connectionStatus.value.copy(isSyncing = false)
+            syncMutex.unlock()
         }
     }
 
@@ -444,6 +502,23 @@ class SmartPlayManager(
             "audiosettings.requestCurrentEqualizerPreset" -> "audiosettings.onEqualizerPreset"
             "audiosettings.requestAvailableEqualizerPresetList" -> "audiosettings.onAvailableEqualizerPresetList"
             "audiosettings.requestBalanceFader" -> "audiosettings.onBalanceFader"
+            "audiosettings.requestCustomEqualizer" -> "audiosettings.onCustomEqualizer"
+            "audiosettings.requestSurroundSense" -> "audiosettings.onSurroundSense"
+            "audiosettings.requestBassExciterSetting" -> "audiosettings.onBassExciterSetting"
+            "audiosettings.requestAGCAutomaticSoundLevelSetting" -> "audiosettings.onAGCAutomaticSoundLevelSetting"
+            "audiosettings.requestSoundRestorerSetting" -> "audiosettings.onSoundRestorerSetting"
+            "audiosettings.requestAmbienceSetting" -> "audiosettings.onAmbienceSetting"
+            "audiosettings.requestVolumeSmootherSetting" -> "audiosettings.onVolumeSmootherSetting"
+            "audiosettings.requestFocusSetting" -> "audiosettings.onFocusSetting"
+            "vehicleinfo.requestEnergyEfficiencyHistoryPerTrip" -> "vehicleinfo.onEnergyEfficiencyHistoryPerTrip"
+            "vehicleinfo.requestEnergyEfficiencyHistoryPerRefuel" -> "vehicleinfo.onEnergyEfficiencyHistoryPerRefuel"
+            "vehicleinfo.requestECOScoreHistoryPerTrip" -> "vehicleinfo.onECOScoreHistoryPerTrip"
+            "vehicleinfo.requestECOScoreHistoryPerRefuel" -> "vehicleinfo.onECOScoreHistoryPerRefuel"
+            "vehicleinfo.requestAverageSpeedHistory" -> "vehicleinfo.onAverageSpeedHistory"
+            "vehicleinfo.requestSpeedLimitAlertStatus" -> "vehicleinfo.onSpeedLimitAlertStatus"
+            "vehicleinfo.requestAlertSetting" -> "vehicleinfo.onAlertSetting"
+            "tuner.requestStationList" -> "tuner.onStationList"
+            "media.requestListPath" -> "media.onListPath"
             else -> method
         }
         handleIncomingRpc(mapped, obj)
@@ -463,6 +538,7 @@ class SmartPlayManager(
         repository.updateSnapshot { snap ->
             TelemetryJsonParser.applyIncomingRpc(snap, method, p, now)
         }
+        SmartPlayWidgetProvider.requestUpdate(context)
         // When the HU reports Power ON after initial boot delay, re-fire telemetry once
         if (method == "common.onDeviceStatus" && now - lastPostBootSyncAtMs > 4_000L) {
             val powerOn = (p["power"] as? JsonObject)?.get("status")?.toString() == "true"
@@ -475,25 +551,30 @@ class SmartPlayManager(
 
     private suspend fun syncTelemetryOnly() {
         if (_connectionStatus.value.state != ConnectionState.CONNECTED) return
-        val telemetryMethods = listOf(
-            "vehicleinfo.requestTPMSInformation",
-            "vehicleinfo.requestAlertList",
-            "vehicleinfo.requestDashboardList",
-            "vehicleinfo.requestWirelessChargingStatus",
-            "vehicleinfo.startUpdatingDrivingRange",
-            "vehicleinfo.startUpdatingAverageEnergyEfficiency",
-            "vehicleinfo.startUpdatingInstantaneousEnergyEfficiency",
-            "vehicleinfo.startUpdatingEcoScore",
-            "vehicleinfo.startUpdatingAverageSpeed",
-            "vehicleinfo.startUpdatingDrivingTime",
-            "vehicleinfo.startUpdatingOneDrivingMileage"
-        )
-        for (m in telemetryMethods) {
-            if (_connectionStatus.value.state != ConnectionState.CONNECTED) break
-            rpc.notify(m, includeId = true)
-            delay(40)
+        if (!syncMutex.tryLock()) return
+        try {
+            val telemetryMethods = listOf(
+                "vehicleinfo.requestTPMSInformation",
+                "vehicleinfo.requestAlertList",
+                "vehicleinfo.requestDashboardList",
+                "vehicleinfo.requestWirelessChargingStatus",
+                "vehicleinfo.startUpdatingDrivingRange",
+                "vehicleinfo.startUpdatingAverageEnergyEfficiency",
+                "vehicleinfo.startUpdatingInstantaneousEnergyEfficiency",
+                "vehicleinfo.startUpdatingEcoScore",
+                "vehicleinfo.startUpdatingAverageSpeed",
+                "vehicleinfo.startUpdatingDrivingTime",
+                "vehicleinfo.startUpdatingOneDrivingMileage"
+            )
+            for (m in telemetryMethods) {
+                if (_connectionStatus.value.state != ConnectionState.CONNECTED) break
+                rpc.notify(m, includeId = true)
+                delay(40)
+            }
+            rpc.emitSystemLog("Post-boot telemetry refresh sent", "${telemetryMethods.size} queries")
+        } finally {
+            syncMutex.unlock()
         }
-        rpc.emitSystemLog("Post-boot telemetry refresh sent", "${telemetryMethods.size} queries")
     }
 
     private fun getBluetoothAdapter(): BluetoothAdapter? {

@@ -17,7 +17,8 @@ data class MarutiCarModel(
     val systemLabel: String,
     val heroRes: Int,
     val topDownRes: Int,
-    val codeHints: List<String> = emptyList()
+    val codeHints: List<String> = emptyList(),
+    val exactRender: Boolean = false
 )
 
 data class ResolvedMarutiSelection(
@@ -46,9 +47,10 @@ object MarutiCatalog {
             bodyStyle = "hatchback",
             bodyLabel = "Hatchback",
             systemLabel = "SmartPlay Pro / Pro+",
-            heroRes = R.drawable.car_hero_hatch,
+            heroRes = R.drawable.car_model_baleno,
             topDownRes = R.drawable.car_topdown_hatch,
-            codeHints = listOf("YRA", "YTA")
+            codeHints = listOf("YRA", "YTA"),
+            exactRender = true
         ),
         MarutiCarModel(
             id = "fronx",
@@ -57,9 +59,10 @@ object MarutiCatalog {
             bodyStyle = "suv",
             bodyLabel = "Crossover SUV",
             systemLabel = "SmartPlay Pro / Pro+",
-            heroRes = R.drawable.car_hero_suv,
+            heroRes = R.drawable.car_model_fronx,
             topDownRes = R.drawable.car_topdown_suv,
-            codeHints = listOf("YTB")
+            codeHints = listOf("YTB", "YTA/B"),
+            exactRender = true
         ),
         MarutiCarModel(
             id = "grand_vitara",
@@ -68,9 +71,10 @@ object MarutiCatalog {
             bodyStyle = "suv",
             bodyLabel = "SUV",
             systemLabel = "SmartPlay Pro / Pro+",
-            heroRes = R.drawable.car_hero_suv,
+            heroRes = R.drawable.car_model_grand_vitara,
             topDownRes = R.drawable.car_topdown_suv,
-            codeHints = listOf("YFG", "YWD")
+            codeHints = listOf("YFG", "YWD"),
+            exactRender = true
         ),
         MarutiCarModel(
             id = "jimny",

@@ -5,8 +5,11 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -31,22 +34,38 @@ class SmartPlayService : Service() {
 
         fun start(context: Context) {
             val intent = Intent(context, SmartPlayService::class.java).apply { action = ACTION_START }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun stop(context: Context) {
             val intent = Intent(context, SmartPlayService::class.java).apply { action = ACTION_STOP }
-            context.startService(intent)
+            runCatching {
+                context.startService(intent)
+            }
         }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var btReceiverRegistered = false
+
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val manager = (application as SmartPlayApp).smartPlayManager
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_ON -> manager.onBluetoothTurnedOn()
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> manager.onBluetoothTurnedOff()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        // Immediately enter foreground BEFORE any Bluetooth work (fixes stock app crash/kill)
         promoteForeground("Listening for Maruti Head Unit...")
+        registerBtStateReceiver()
         val manager = (application as SmartPlayApp).smartPlayManager
         serviceScope.launch {
             manager.connectionStatus.collect { status ->
@@ -87,22 +106,40 @@ class SmartPlayService : Service() {
     }
 
     override fun onDestroy() {
+        if (btReceiverRegistered) {
+            runCatching { unregisterReceiver(btStateReceiver) }
+            btReceiverRegistered = false
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun registerBtStateReceiver() {
+        if (btReceiverRegistered) return
+        runCatching {
+            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            ContextCompat.registerReceiver(this, btStateReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            btReceiverRegistered = true
+        }
+    }
+
     private fun promoteForeground(statusText: String) {
         val notification = buildNotification(statusText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        }.onFailure {
+            // Avoid crash if Android 14+ rejects connectedDevice FGS before BLUETOOTH_CONNECT grant
+            runCatching { stopSelf() }
         }
     }
 

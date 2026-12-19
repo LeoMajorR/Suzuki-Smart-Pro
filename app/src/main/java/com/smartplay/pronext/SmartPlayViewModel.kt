@@ -7,6 +7,7 @@ import com.smartplay.pronext.bluetooth.ConnectionStatus
 import com.smartplay.pronext.bluetooth.SmartPlayService
 import com.smartplay.pronext.data.CarSnapshot
 import com.smartplay.pronext.data.DiagnosticExporter
+import com.smartplay.pronext.data.EQ_BAND_LABELS
 import com.smartplay.pronext.data.SavedSyncProfile
 import com.smartplay.pronext.protocol.WireLogEntry
 import kotlinx.coroutines.flow.StateFlow
@@ -105,6 +106,166 @@ class SmartPlayViewModel(application: Application) : AndroidViewModel(applicatio
         manager.sendSimpleCommand(method, buildJsonObject { put("step", value) })
     }
 
+    fun setBalanceFader(balance: Int, fader: Int) {
+        if (!canControlVolume()) return
+        val b = balance.coerceIn(-10, 10)
+        val f = fader.coerceIn(-10, 10)
+        repo.updateSnapshot { it.copy(audio = it.audio.copy(balance = b, fader = f)) }
+        manager.sendSimpleCommand(
+            "audiosettings.setBalanceFader",
+            buildJsonObject {
+                put("balance", b)
+                put("fader", f)
+            }
+        )
+    }
+
+    fun setCustomEqBand(index: Int, step: Int) {
+        if (!canControlVolume()) return
+        if (index !in EQ_BAND_LABELS.indices) return
+        val clamped = step.coerceIn(-10, 10)
+        repo.updateSnapshot { snap ->
+            val updated = snap.proDsp.customEqBands.toMutableList()
+            while (updated.size < 13) updated.add(0)
+            updated[index] = clamped
+            snap.copy(
+                audio = snap.audio.copy(eqPreset = "Custom"),
+                proDsp = snap.proDsp.copy(customEqBands = updated)
+            )
+        }
+        manager.sendSimpleCommand(
+            "audiosettings.adjustCustomEqualizer",
+            buildJsonObject {
+                put("band", EQ_BAND_LABELS[index])
+                put("step", clamped)
+            }
+        )
+    }
+
+    fun resetCustomEq() {
+        if (!canControlVolume()) return
+        repo.updateSnapshot { it.copy(proDsp = it.proDsp.copy(customEqBands = List(13) { 0 })) }
+        manager.sendSimpleCommand("audiosettings.resetCustomEqualizer")
+    }
+
+    fun setDspToggle(setting: String, enabled: Boolean) {
+        if (!canControlVolume()) return
+        repo.updateSnapshot { snap ->
+            val dsp = snap.proDsp
+            val updated = when (setting) {
+                "surroundSense" -> dsp.copy(surroundSense = enabled)
+                "bassExciter" -> dsp.copy(bassExciter = enabled)
+                "agc" -> dsp.copy(agc = enabled)
+                "soundRestorer" -> dsp.copy(soundRestorer = enabled)
+                "ambience" -> dsp.copy(ambience = enabled)
+                "volumeSmoother" -> dsp.copy(volumeSmoother = enabled)
+                else -> dsp
+            }
+            snap.copy(proDsp = updated)
+        }
+        val method = when (setting) {
+            "surroundSense" -> "audiosettings.setSurroundSense"
+            "bassExciter" -> "audiosettings.setBassExciterSetting"
+            "agc" -> "audiosettings.setAGCAutomaticSoundLevelSetting"
+            "soundRestorer" -> "audiosettings.setSoundRestorerSetting"
+            "ambience" -> "audiosettings.setAmbienceSetting"
+            "volumeSmoother" -> "audiosettings.setVolumeSmootherSetting"
+            else -> return
+        }
+        manager.sendSimpleCommand(method, buildJsonObject { put("status", enabled) })
+    }
+
+    fun setDspFocus(mode: String) {
+        if (!canControlVolume()) return
+        repo.updateSnapshot { it.copy(proDsp = it.proDsp.copy(focusMode = mode)) }
+        manager.sendSimpleCommand("audiosettings.setFocusSetting", buildJsonObject { put("focus", mode) })
+    }
+
+    fun sendMediaBrowse(action: String, folder: String? = null) {
+        val params = if (!folder.isNullOrBlank()) buildJsonObject { put("path", folder) } else null
+        manager.sendSimpleCommand("media.$action", params)
+    }
+
+    fun setSpeedLimitAlert(enabled: Boolean? = null, value: Int? = null, type: String? = null) {
+        if (savedProfile.value.viewOnlyMode) return
+        repo.updateSnapshot { snap ->
+            val vs = snap.vehicleSettings
+            snap.copy(
+                vehicleSettings = vs.copy(
+                    speedLimitEnabled = enabled ?: vs.speedLimitEnabled,
+                    speedLimitValue = value ?: vs.speedLimitValue,
+                    speedLimitType = type ?: vs.speedLimitType
+                )
+            )
+        }
+        enabled?.let {
+            manager.sendSimpleCommand("vehicleinfo.changeSpeedLimitAlertStatus", buildJsonObject { put("status", it) })
+        }
+        value?.let {
+            manager.sendSimpleCommand("vehicleinfo.changeSpeedLimitAlertValue", buildJsonObject { put("value", it) })
+        }
+        type?.let {
+            manager.sendSimpleCommand("vehicleinfo.changeSpeedLimitAlertType", buildJsonObject { put("type", it) })
+        }
+    }
+
+    fun setAlertSetting(type: String, enabled: Boolean) {
+        if (savedProfile.value.viewOnlyMode) return
+        repo.updateSnapshot { snap ->
+            val vs = snap.vehicleSettings
+            val updated = when (type) {
+                "lowfuel" -> vs.copy(lowFuelAlert = enabled)
+                "lowcng" -> vs.copy(lowCngAlert = enabled)
+                "doorajar" -> vs.copy(doorAjarAlert = enabled)
+                "tpms" -> vs.copy(tpmsAlert = enabled)
+                "freezeroad" -> vs.copy(freezeRoadAlert = enabled)
+                "alertvoiceprompts" -> vs.copy(alertVoicePrompts = enabled)
+                else -> vs
+            }
+            snap.copy(vehicleSettings = updated)
+        }
+        manager.sendSimpleCommand(
+            "vehicleinfo.changeAlertSetting",
+            buildJsonObject {
+                put("type", type)
+                put("status", enabled)
+            }
+        )
+    }
+
+    fun setDisplayOn(on: Boolean) {
+        if (savedProfile.value.viewOnlyMode) return
+        repo.updateSnapshot { it.copy(vehicleSettings = it.vehicleSettings.copy(displayOn = on)) }
+        manager.sendSimpleCommand(if (on) "common.displayOn" else "common.displayOff")
+    }
+
+    fun subscribeCanSignal(canId: String, startByte: Int = 0, startBit: Int = 0, highSpeed: Boolean = false) {
+        val clean = canId.trim()
+        if (clean.isEmpty()) return
+        manager.sendSimpleCommand(
+            "vehicleinfo.subscribeCANData",
+            buildJsonObject {
+                put("canid", clean)
+                put("startbyte", startByte)
+                put("startbit", startBit)
+                put("highspeed", highSpeed)
+            }
+        )
+    }
+
+    fun unsubscribeCanSignal(canId: String) {
+        val clean = canId.trim()
+        if (clean.isEmpty()) return
+        manager.sendSimpleCommand(
+            "vehicleinfo.unsubscribeCANData",
+            buildJsonObject { put("canid", clean) }
+        )
+    }
+
+    fun buildHistoryCsvShareIntent(): Intent {
+        return DiagnosticExporter.createHistoryCsvShareIntent(app, carSnapshot.value)
+    }
+
     fun sendMediaAction(action: String) {
         if (savedProfile.value.viewOnlyMode) return
         manager.sendSimpleCommand("media.$action")
@@ -180,8 +341,27 @@ class SmartPlayViewModel(application: Application) : AndroidViewModel(applicatio
             prev.copy(
                 selectedMarutiModelId = "",
                 carAvatarOverride = "auto",
-                hasConfirmedCarAvatar = false
+                hasConfirmedCarAvatar = false,
+                customCarPhotoPath = ""
             )
+        }
+    }
+
+    fun markTutorialCompleted() {
+        repo.updateProfile(markDirty = false) { prev ->
+            prev.copy(hasCompletedTutorial = true)
+        }
+    }
+
+    fun setCustomCarPhotoPath(path: String) {
+        repo.updateProfile(markDirty = false) { prev ->
+            prev.copy(customCarPhotoPath = path, hasConfirmedCarAvatar = true)
+        }
+    }
+
+    fun setTpmsDisplayMode(mode: String) {
+        repo.updateProfile(markDirty = false) { prev ->
+            prev.copy(tpmsDisplayMode = mode)
         }
     }
 

@@ -137,6 +137,43 @@ object DiagnosticExporter {
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
     }
 
+    fun buildHistoryCsv(snapshot: CarSnapshot): String {
+        val sb = StringBuilder()
+        sb.appendLine("Category,Label,Value,Unit")
+        snapshot.history.efficiencyPerTrip.forEach {
+            sb.appendLine("Trip Efficiency,\"${it.label}\",${it.value},${it.unit}")
+        }
+        snapshot.history.efficiencyPerRefuel.forEach {
+            sb.appendLine("Refuel Efficiency,\"${it.label}\",${it.value},${it.unit}")
+        }
+        snapshot.history.ecoScorePerTrip.forEach {
+            sb.appendLine("Trip Eco Score,\"${it.label}\",${it.value},${it.unit}")
+        }
+        snapshot.history.ecoScorePerRefuel.forEach {
+            sb.appendLine("Refuel Eco Score,\"${it.label}\",${it.value},${it.unit}")
+        }
+        snapshot.history.avgSpeedHistory.forEach {
+            sb.appendLine("Average Speed,\"${it.label}\",${it.value},${it.unit}")
+        }
+        return sb.toString()
+    }
+
+    fun createHistoryCsvShareIntent(context: Context, snapshot: CarSnapshot): Intent {
+        val csv = buildHistoryCsv(snapshot)
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val outFile = File(dir, "smartplay_history_$stamp.csv")
+        outFile.writeText(csv)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/csv"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, "SmartPlay Pro Next Trip & Refuel History")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return Intent.createChooser(sendIntent, "Export Trip History CSV")
+    }
+
     fun createShareIntent(context: Context, jsonContent: String): Intent {
         val uri = writeExportUri(context, jsonContent)
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
